@@ -40,6 +40,7 @@ pub struct EcoMusic {
 	events: Receiver<EcoEvent>,
 	use_native_audio: bool,
 	backend: Option<PlaybackBackend>,
+	playback_active: bool,
 	bookmarks: Vec<Bookmark>,
 	bookmark_sel: usize,
 	url: String,
@@ -81,6 +82,7 @@ impl EcoMusic {
 			events,
 			use_native_audio,
 			backend: None,
+			playback_active: false,
 			bookmarks: bookmarks::read(&path),
 			bookmark_sel: usize::MAX,
 			url: String::new(),
@@ -140,6 +142,7 @@ impl EcoMusic {
 				PlaybackBackend::Mpv { mut handle, .. } => handle.close(),
 			}
 		}
+		self.playback_active = false;
 		self.clear_thumbnail();
 		self.position = 0.0;
 		self.duration = 0.0;
@@ -263,6 +266,7 @@ impl EcoMusic {
 		if let Some(PlaybackBackend::Native(engine)) = &self.backend {
 			engine.load_queue(queue, self.repeat);
 		}
+		self.playback_active = true;
 		self.status = "音声を取得中…".into();
 	}
 
@@ -276,6 +280,7 @@ impl EcoMusic {
 				ready: false,
 				pending_selected: Some(selected),
 			});
+			self.playback_active = true;
 			self.status = "プレーヤーを起動中…".into();
 			return;
 		}
@@ -325,6 +330,7 @@ impl EcoMusic {
 				Value::from(if self.repeat { "inf" } else { "no" }),
 			]);
 		}
+		self.playback_active = true;
 		self.status = "音声を取得中…".into();
 	}
 
@@ -448,6 +454,10 @@ impl EcoMusic {
 			}
 			EcoEvent::PlayerError(msg) => {
 				self.backend = None;
+				self.playback_active = false;
+				self.clear_thumbnail();
+				self.position = 0.0;
+				self.duration = 0.0;
 				self.status = msg;
 			}
 			EcoEvent::LoadError(msg) => {
@@ -536,6 +546,7 @@ impl EcoMusic {
 				}
 			}
 			Some("file-loaded") => {
+				self.playback_active = true;
 				self.status = self.playing_status().into();
 			}
 			Some("end-file") if obj.get("reason") == Some(&json!("error")) => {
@@ -543,6 +554,10 @@ impl EcoMusic {
 					"この曲を再生できません。次の曲へ進みます。yt-dlpの更新も確認してください。".into();
 			}
 			Some("idle") => {
+				self.playback_active = false;
+				self.position = 0.0;
+				self.duration = 0.0;
+				self.clear_thumbnail();
 				self.status = "停止中".into();
 			}
 			_ => {}
@@ -650,7 +665,7 @@ impl EcoMusic {
 					{
 						play_clicked = true;
 					}
-					let active = self.ready && self.backend.is_some();
+					let active = self.ready && self.backend.is_some() && self.playback_active;
 					ui.add_enabled_ui(active, |ui| {
 						if theme::bevel_button(ui, "前へ").clicked() {
 							self.transport_prev();
@@ -691,7 +706,8 @@ impl EcoMusic {
 
 					// 右側: 凹 LCD ウィンドウ（曲名・時刻・セグメント進捗バー）
 					let lcd_w = ui.available_width().max(60.0).floor();
-					let lcd_h = thumb_outer.y;
+					let line_h = ui.text_style_height(&egui::TextStyle::Body);
+					let lcd_h = thumb_outer.y.max((line_h * 2.0 + 23.0).ceil());
 					let (lcd_rect, _) =
 						ui.allocate_exact_size(egui::vec2(lcd_w, lcd_h), egui::Sense::hover());
 					let lcd_rect = theme::snap_rect(lcd_rect);
@@ -763,7 +779,7 @@ impl EcoMusic {
 							.layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
 					);
 					right_ui.set_clip_rect(right_inner);
-					let mode_tag = if self.backend.is_none() {
+					let mode_tag = if !self.playback_active || self.backend.is_none() {
 						"IDLE"
 					} else if self.use_native_audio {
 						"OPUS"
@@ -882,12 +898,18 @@ impl EcoMusic {
 						.layout(egui::Layout::left_to_right(egui::Align::Center)),
 				);
 				edit_ui.set_clip_rect(edit_inner);
-				edit_ui.add(
+				let url_resp = edit_ui.add(
 					egui::TextEdit::singleline(&mut self.url)
 						.frame(egui::Frame::NONE)
 						.hint_text("YouTube Musicの再生リストURL")
 						.desired_width(edit_inner.width()),
 				);
+				if !self.busy
+					&& url_resp.lost_focus()
+					&& edit_ui.input(|i| i.key_pressed(egui::Key::Enter))
+				{
+					self.load();
+				}
 
 				ui.horizontal_wrapped(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -1043,6 +1065,7 @@ mod tests {
 			events,
 			use_native_audio: true,
 			backend: None,
+			playback_active: false,
 			bookmarks: vec![Bookmark {
 				title: title.clone(),
 				url: "https://www.youtube.com/playlist?list=PLfixture".into(),
@@ -1246,6 +1269,22 @@ mod tests {
 		app.stop_player();
 		assert!(app.thumbnail.is_none());
 		assert!(app.thumbnail_id.is_none());
+		assert!(!app.playback_active);
+	}
+
+	#[test]
+	fn idle_event_resets_active_state_and_clock() {
+		let mut app = fixture(egui::Context::default(), 1);
+		app.playback_active = true;
+		app.position = 42.0;
+		app.duration = 120.0;
+		app.thumbnail_id = Some(*b"abcdefghijk");
+		app.handle_event(EcoEvent::Mpv(json!({"event": "idle"})));
+		assert!(!app.playback_active);
+		assert_eq!(app.position, 0.0);
+		assert_eq!(app.duration, 0.0);
+		assert!(app.thumbnail_id.is_none());
+		assert_eq!(app.status, "停止中");
 	}
 
 	#[test]

@@ -2,8 +2,9 @@
 //!
 //! 1回あたり 512 KiB（Opus 70〜128kbps で約 30〜60 秒分）を単発 `curl --http1.1 -r` で取得し、
 //! 完了次第 `curl` を即終了させるため、再生中の常駐 HTTP/TLS メモリは 0 B になる。
-//! メモリ内バッファ上限は 1.5 MiB（最大約 90〜170 秒の先読み）。
+//! YouTube URL の IP 署名（IPv4/IPv6）に合わせて `-4`/`-6` と `User-Agent` を付与して 403 を防ぐ。
 
+use super::resolver::IpFamily;
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
@@ -38,6 +39,8 @@ pub struct ChunkedHttpsStream {
 impl ChunkedHttpsStream {
 	pub fn start(
 		url: String,
+		user_agent: Option<String>,
+		ip_family: IpFamily,
 		content_length: Option<u64>,
 		cancel: Arc<AtomicBool>,
 		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
@@ -54,7 +57,14 @@ impl ChunkedHttpsStream {
 		let shared_w = Arc::clone(&shared);
 		let cancel_w = Arc::clone(&cancel);
 		let worker = std::thread::spawn(move || {
-			fetch_loop(&url, content_length, &shared_w, &cancel_w);
+			fetch_loop(
+				&url,
+				user_agent.as_deref(),
+				ip_family,
+				content_length,
+				&shared_w,
+				&cancel_w,
+			);
 		});
 		Self {
 			shared,
@@ -65,7 +75,6 @@ impl ChunkedHttpsStream {
 		}
 	}
 
-	/// キャンセル通知を行い、待機中の `read` とバックグラウンド取得を即時解除する。
 	pub fn wake_cancel(&self) {
 		self.cancel.store(true, Ordering::SeqCst);
 		self.shared.1.notify_all();
@@ -139,6 +148,8 @@ impl Drop for ChunkedHttpsStream {
 
 fn fetch_loop(
 	url: &str,
+	user_agent: Option<&str>,
+	ip_family: IpFamily,
 	content_length: Option<u64>,
 	shared: &(Mutex<SharedBuffer>, Condvar),
 	cancel: &AtomicBool,
@@ -164,10 +175,10 @@ fn fetch_loop(
 				let (next_g, _) = cv.wait_timeout(g, Duration::from_millis(200)).unwrap();
 				g = next_g;
 			}
-			if cancel.load(Ordering::Relaxed) || g.bytes.len() >= MAX_BUFFER_BYTES {
-				if cancel.load(Ordering::Relaxed) {
-					break;
-				}
+			if cancel.load(Ordering::Relaxed) {
+				break;
+			}
+			if g.bytes.len() >= MAX_BUFFER_BYTES {
 				continue;
 			}
 		}
@@ -176,13 +187,14 @@ fn fetch_loop(
 			Some(total) => (offset + CHUNK_BYTES - 1).min(total.saturating_sub(1)),
 			None => offset + CHUNK_BYTES - 1,
 		};
+		let expected_len = end - offset + 1;
 
 		let mut chunk = None;
 		for attempt in 0..=MAX_RETRIES {
 			if cancel.load(Ordering::Relaxed) {
 				break;
 			}
-			match fetch_range_chunk(url, offset, end, cancel) {
+			match fetch_range_chunk(url, user_agent, ip_family, offset, end, cancel) {
 				Ok(data) => {
 					chunk = Some(data);
 					break;
@@ -213,8 +225,8 @@ fn fetch_loop(
 			Some(data) => {
 				let received = data.len() as u64;
 				offset += received;
-				let hit_eof = received < (end - offset + received + 1)
-					|| content_length.is_some_and(|total| offset >= total);
+				let hit_eof =
+					received < expected_len || content_length.is_some_and(|total| offset >= total);
 				let mut g = lock.lock().unwrap();
 				g.bytes.extend(data);
 				if hit_eof {
@@ -245,6 +257,8 @@ enum FetchErr {
 
 fn fetch_range_chunk(
 	url: &str,
+	user_agent: Option<&str>,
+	ip_family: IpFamily,
 	start: u64,
 	end: u64,
 	cancel: &AtomicBool,
@@ -252,21 +266,30 @@ fn fetch_range_chunk(
 	let range = format!("{start}-{end}");
 	let max_len = (end.saturating_sub(start) + 1) as usize;
 	let mut cmd = Command::new("curl");
+	cmd.args([
+		"-sS",
+		"-L",
+		"--fail",
+		"--proto",
+		"=https",
+		"--http1.1",
+		"--max-time",
+		"15",
+	]);
+	match ip_family {
+		IpFamily::V6 => {
+			cmd.arg("-6");
+		}
+		IpFamily::V4 => {
+			cmd.arg("-4");
+		}
+		IpFamily::Any => {}
+	}
+	if let Some(ua) = user_agent.filter(|s| !s.is_empty()) {
+		cmd.args(["-A", ua]);
+	}
 	cmd
-		.args([
-			"-sS",
-			"-L",
-			"--fail",
-			"--proto",
-			"=https",
-			"--http1.1",
-			"--max-time",
-			"15",
-			"-r",
-			&range,
-			"--",
-			url,
-		])
+		.args(["-r", &range, "--", url])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())

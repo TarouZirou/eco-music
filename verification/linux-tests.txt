@@ -1,8 +1,9 @@
-    Finished `release` profile [optimized] target(s) in 0.34s
-     Running unittests src/lib.rs (target/release/build/eco-music/ec7768c18b72adb6/out/eco_music-ec7768c18b72adb6)
+   Compiling eco-music v0.3.1 (/media/hdd/Programs/eco-music)
+    Finished `release` profile [optimized] target(s) in 1m 32s
+     Running unittests src/lib.rs (target/release/build/eco-music/dc7b90868d9dc101/out/eco_music-dc7b90868d9dc101)
 
-running 27 tests
-test audio::resolver::tests::extracts_clen_from_googlevideo_url ... ok
+running 28 tests
+test audio::resolver::tests::extracts_clen_and_ip_family_from_googlevideo_url ... ok
 test audio::webm::tests::demuxes_minimal_webm_opus_stream ... ok
 test audio::opus::tests::opus_decoder_initializes_when_library_present ... ok
 test bookmarks::tests::corrupt_file_returns_empty ... ok
@@ -10,6 +11,7 @@ test bookmarks::tests::invalid_rows_are_skipped_but_valid_kept ... ok
 test bookmarks::tests::atomic_bookmarks_roundtrip ... ok
 test bookmarks::tests::save_ignores_old_temp_symlink_and_cleans_up_failed_rename ... ok
 test extract::tests::empty_list_reports_failure ... ok
+test extract::tests::filters_deleted_and_private_videos ... ok
 test extract::tests::parse_falls_back_to_id_for_missing_title ... ok
 test extract::tests::parse_filters_invalid_entries ... ok
 test extract::tests::streaming_lines_parses_compact_format ... ok
@@ -30,36 +32,37 @@ test extract::tests::collects_output_after_leader_exits ... ok
 test extract::tests::cancellation_covers_inherited_pipes ... ok
 test extract::tests::timeout_covers_inherited_stdout_and_stderr ... ok
 
-test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.41s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.42s
 
-     Running unittests src/main.rs (target/release/build/eco-music/9913c2634497af11/out/eco_music-9913c2634497af11)
+     Running unittests src/main.rs (target/release/build/eco-music/f029d1eb5ad3a9d5/out/eco_music-f029d1eb5ad3a9d5)
 
-running 8 tests
+running 9 tests
 test ui::sw_render::tests::renders_solid_and_clipped_quad ... ok
 test ui::sw_render::tests::renders_textured_quad_and_frees_texture ... ok
 test ui::tests::save_rejects_unloaded_url_without_changing_bookmarks ... ok
-test ui::tests::thumbnail_event_replaces_and_stop_clears_texture ... ok
+test ui::tests::idle_event_resets_active_state_and_clock ... ok
 test ui::tests::shutdown_cancels_and_joins_extraction ... ok
+test ui::tests::thumbnail_event_replaces_and_stop_clears_texture ... ok
 test ui::tests::legacy_ui_renders_cleanly_through_sw_renderer ... ok
 test ui::tests::clicking_a_virtual_row_selects_it_and_loading_clears_selection ... ok
 test ui::tests::transport_stays_visible_with_empty_and_large_playlists_and_thumbnail ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.79s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
 
-     Running tests/process.rs (target/release/build/eco-music/529eb4564f16ba4a/out/process-529eb4564f16ba4a)
+     Running tests/process.rs (target/release/build/eco-music/53c942ba28f8d057/out/process-53c942ba28f8d057)
 
 running 9 tests
 test cancel_stops_extractor_child ... ok
 test close_cancels_backend_startup ... ok
 test drop_stops_normal_backend ... ok
 test close_interrupts_full_socket_backlog ... ok
+test close_interrupts_nonresponsive_ipc_and_kills_descendants ... ok
 test missing_binary_reports_notfound ... ok
 test drop_interrupts_nonresponsive_ungrouped_backend ... ok
-test close_interrupts_nonresponsive_ipc_and_kills_descendants ... ok
 test ipc_commands_events_and_clean_exit ... ok
 test timeout_kills_extractor_child ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
 
    Doc-tests eco_music
 

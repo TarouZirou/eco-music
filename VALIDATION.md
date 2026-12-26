@@ -1,8 +1,27 @@
-# 検証記録 — Eco Music 0.3.0
+# 検証記録 — Eco Music 0.3.1
 
-この成果物は試作版です。実機再生確認済みの製品版ではありません。
+## 0.3.1 不具合修正と実機検証記録
 
-## 徹底省メモリ最適化（30 MB 以下・平均 CPU 20% 以下）とリファクタリングの実測記録
+- **マウス移動時の画面チラつき修正（`src/ui/display.rs`, `src/main.rs`）**:
+  - Wayland `wl_shm` を単一バッファ＋`fallocate(FALLOC_FL_PUNCH_HOLE)` から、コンポジタの `wl_buffer.release` を厳密に守る**遅延ダブルバッファ**へ刷新（未解放バッファへの上書き・黒フラッシュを完全解消）。300ms 無操作後に余剰 2 枚目バッファを破棄して 1 枚運用へ戻す。
+  - 描画プリミティブ列の軽量 FNV-1a ハッシュ比較で無変化フレームのラスタライズ・Wayland 提出を丸ごと省略し、40fps ペーシング（25ms）と新規グリフ転送時のみのフォント `MADV_DONTNEED` 解放を実装。
+- **無音バグの二重原因を修正（`src/audio/{output,resolver,stream,mod}.rs`）**:
+  - 音声出力の優先順を `libpulse-simple.so.0`（PipeWire-Pulse / PulseAudio）最優先・`libasound.so.2`（ALSA）フォールバックへ変更し、デスクトップ標準出力先（HDMI 等）へ確実にルーティングされるよう修正。曲終了時の `sink.drain()` も追加。
+  - デュアルスタック環境で `yt-dlp` が IPv6 署名 URL（`ip=...`）を返した際に `curl` が IPv4 で接続して HTTP 403 になる問題を、`ip=` ファミリ判定による `-6`/`-4` 指定と `User-Agent` 転送で解決。
+  - 非 WebM/Opus の稀なトラック向けに単発 `ffmpeg` PCM パイプフォールバックを追加。
+- **削除済み・非公開動画の除外（`src/extract.rs`, `android/.../Extractor.java`）**:
+  - `[Deleted video]` / `[Private video]` / `[Unavailable video]`（大文字小文字・括弧有無・日本語表記含む）および `availability`（`private` / `needs_auth` / `subscriber_only` / `premium_only`）を除外。`yt-dlp --print` は欠損値でも有効 JSON になる `%(field|"")j` 形式へ修正。
+- **その他の不具合修正**:
+  - 非リピート末尾で「次へ」押下時に最終曲を再再生せず `idle` 終了し、UI 側も `IDLE` 表示・`0:00 / 0:00`・サムネイル解放へ正しく復帰するよう修正。
+  - 次曲プリフェッチ実行中の停止・終了時に即時キャンセルされるよう改善（最大 30 秒待機を解消）。
+  - URL 入力欄での Enter キー確定によるリスト取得、および 24pt 拡大フォント時の LCD 高さ自動拡張に対応。
+- **実機ライブ検証（Arch Linux / `niri` 4K Wayland + PipeWire-Pulse / `PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu`）**:
+  - `pactl list sink-inputs` にて `eco-music` (`s16le 2ch 48000Hz`, `Corked: no`, `Mute: no`, デフォルト HDMI Sink 116) の実再生を確認。
+  - 定常再生時: **RSS 23.24 MiB（平均 24.73 MiB、目標 ≤ 30 MiB 達成） / PSS 14.90 MiB / PrivD 6.09 MiB / 平均 CPU 2.36%（目標 ≤ 20% 達成）**。
+  - `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
+  - `cargo test --release --locked --offline`: **46 件通過**。
+
+## 0.3.0 徹底省メモリ最適化（30 MB 以下・平均 CPU 20% 以下）とリファクタリングの実測記録
 
 ### Linux（Arch Linux / 4K Wayland・実再生リスト `PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu` 実測比較）
 

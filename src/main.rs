@@ -1,7 +1,7 @@
 //! Eco Music / Linux エントリポイント。
 //!
-//! `winit` イベントループと `ui::display`（正確サイズ単一 Wayland `wl_shm` / X11 `softbuffer`）、
-//! `ui::sw_render`（Pure-Rust CPU ラスタライザ）、`ui::fonts`（`mmap`＋描画後 `MADV_DONTNEED`）
+//! `winit` イベントループと `ui::display`（遅延ダブルバッファ Wayland `wl_shm` / X11 `softbuffer`）、
+//! `ui::sw_render`（Pure-Rust CPU ラスタライザ）、`ui::fonts`（`mmap`＋待機時 `MADV_DONTNEED`）
 //! を疎結合に統合する。
 
 mod ui;
@@ -17,6 +17,11 @@ use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// マウス移動・連続スクロールを最大 40fps へ間引き、CPU 負荷とチラつきを抑える。
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(25);
+/// 描画が止まってから余剰バッファとフォント mmap ページを OS へ返却するまでの待機時間。
+const IDLE_RECLAIM_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
@@ -57,6 +62,9 @@ struct Runner {
 	app: Option<EcoMusic>,
 	occluded: bool,
 	needs_repaint: bool,
+	redraw_requested: bool,
+	last_paint: Option<Instant>,
+	last_frame_hash: Option<u64>,
 	repaint_at: Option<Instant>,
 	reclaim_at: Option<Instant>,
 }
@@ -75,12 +83,16 @@ impl Runner {
 			app: None,
 			occluded: false,
 			needs_repaint: true,
+			redraw_requested: false,
+			last_paint: None,
+			last_frame_hash: None,
 			repaint_at: None,
 			reclaim_at: None,
 		}
 	}
 
 	fn paint_frame(&mut self, event_loop: &ActiveEventLoop) {
+		self.redraw_requested = false;
 		if self.occluded {
 			self.needs_repaint = false;
 			return;
@@ -123,51 +135,79 @@ impl Runner {
 			full_output.platform_output,
 		);
 
+		let textures_changed = !full_output.textures_delta.set.is_empty();
 		self.renderer.update_textures(&mut full_output.textures_delta);
+		// 新規グリフをアトラスへ転送した直後のみフォント mmap ページを返却（瞬間スパイク防止＆毎フレーム再フォルト回避）
+		if textures_changed {
+			self.fonts.release_pages();
+		}
 
 		let primitives = app.ctx.tessellate(full_output.shapes, paint_ppp);
 		let clear = app.ctx.global_style().visuals.panel_fill;
+		let frame_hash = hash_frame(buf_w, buf_h, paint_ppp, clear, &primitives);
+		let now = Instant::now();
 
-		display.present_with(buf_w, buf_h, |buffer| {
-			self.renderer
-				.paint(buffer, buf_w, buf_h, paint_ppp, clear, &primitives);
-		});
-
-		self.renderer.free_textures(&mut full_output.textures_delta);
-		// アトラスへ転送済みのフォントページをプロセス RSS から即時返却する（約19MiB削減）
-		self.fonts.release_pages();
-		// 100ms後に1度だけ wl_buffer.release を確認し、SHM memfd を解放する
-		self.reclaim_at = if display.try_reclaim(false) {
-			None
+		let presented = if !textures_changed && self.last_frame_hash == Some(frame_hash) {
+			// マウス移動等で画面内容が1ピクセルも変化していないフレームはラスタライズ・Wayland提出を丸ごと省略する
+			true
 		} else {
-			Some(Instant::now() + Duration::from_millis(100))
+			let ok = display.present_with(buf_w, buf_h, |buffer| {
+				self.renderer
+					.paint(buffer, buf_w, buf_h, paint_ppp, clear, &primitives);
+			});
+			if ok {
+				self.last_frame_hash = Some(frame_hash);
+				self.reclaim_at = Some(now + IDLE_RECLAIM_DELAY);
+			}
+			ok
 		};
 
-		if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
+		self.renderer.free_textures(&mut full_output.textures_delta);
+		self.last_paint = Some(now);
+
+		if !presented {
+			self.needs_repaint = true;
+		} else if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
 			if vp.repaint_delay.is_zero() {
 				self.needs_repaint = true;
 			} else if vp.repaint_delay < Duration::from_secs(3600) {
-				self.repaint_at = Some(Instant::now() + vp.repaint_delay);
+				self.repaint_at = Some(now + vp.repaint_delay);
 			}
 		}
 	}
 
-	fn update_control_flow(&self, event_loop: &ActiveEventLoop) {
+	fn update_control_flow(&mut self, event_loop: &ActiveEventLoop) {
+		let now = Instant::now();
+		let mut next_deadline: Option<Instant> = None;
+
 		if self.needs_repaint && !self.occluded {
-			if let Some(window) = &self.window {
-				window.request_redraw();
-			}
-			event_loop.set_control_flow(ControlFlow::Wait);
-		} else {
-			let next = match (self.repaint_at, self.reclaim_at) {
-				(Some(a), Some(b)) => Some(a.min(b)),
-				(a, b) => a.or(b),
-			};
-			if let Some(deadline) = next {
-				event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+			let earliest = self
+				.last_paint
+				.map(|last| last + MIN_FRAME_INTERVAL)
+				.unwrap_or(now);
+			if now >= earliest {
+				if !self.redraw_requested
+					&& let Some(window) = &self.window
+				{
+					window.request_redraw();
+					self.redraw_requested = true;
+				}
 			} else {
-				event_loop.set_control_flow(ControlFlow::Wait);
+				next_deadline = Some(earliest);
 			}
+		}
+
+		for cand in [self.repaint_at, self.reclaim_at].into_iter().flatten() {
+			next_deadline = Some(match next_deadline {
+				Some(cur) => cur.min(cand),
+				None => cand,
+			});
+		}
+
+		if let Some(deadline) = next_deadline {
+			event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+		} else {
+			event_loop.set_control_flow(ControlFlow::Wait);
 		}
 	}
 }
@@ -243,23 +283,21 @@ impl ApplicationHandler<UserEvent> for Runner {
 
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
 		let now = Instant::now();
-		if let Some(deadline) = self.reclaim_at
-			&& now >= deadline
-		{
-			self.reclaim_at = None;
-			if let Some(display) = self.display.as_mut() {
-				display.try_reclaim(true);
-			}
-		} else if let Some(display) = self.display.as_mut()
-			&& display.try_reclaim(false)
-		{
-			self.reclaim_at = None;
-		}
 		if let Some(deadline) = self.repaint_at
 			&& now >= deadline
 		{
 			self.repaint_at = None;
 			self.needs_repaint = true;
+		}
+		if !self.needs_repaint
+			&& let Some(deadline) = self.reclaim_at
+			&& now >= deadline
+		{
+			self.reclaim_at = None;
+			if let Some(display) = self.display.as_mut() {
+				let _ = display.try_reclaim(true);
+			}
+			self.fonts.release_pages();
 		}
 		self.update_control_flow(event_loop);
 	}
@@ -284,12 +322,14 @@ impl ApplicationHandler<UserEvent> for Runner {
 			WindowEvent::Occluded(occluded) => {
 				self.occluded = occluded;
 				if occluded {
+					self.last_frame_hash = None;
 					if let Some(display) = self.display.as_mut() {
 						display.release_backing();
 					}
 					self.fonts.release_pages();
 					eco_music::trim_heap();
 				} else {
+					self.last_frame_hash = None;
 					self.needs_repaint = true;
 				}
 			}
@@ -301,6 +341,9 @@ impl ApplicationHandler<UserEvent> for Runner {
 					(self.window.as_ref(), self.egui_state.as_mut())
 				{
 					let resp = egui_state.on_window_event(window, &other);
+					if matches!(other, WindowEvent::Resized(_)) {
+						self.last_frame_hash = None;
+					}
 					if resp.repaint || matches!(other, WindowEvent::Resized(_) | WindowEvent::Focused(_)) {
 						self.needs_repaint = true;
 					}
@@ -318,4 +361,55 @@ impl ApplicationHandler<UserEvent> for Runner {
 			app.shutdown();
 		}
 	}
+}
+
+/// 描画プリミティブ列の軽量 FNV-1a ハッシュを計算し、無変化フレームの冗長ラスタライズを省略する。
+fn hash_frame(
+	width: usize,
+	height: usize,
+	ppp: f32,
+	clear: egui::Color32,
+	primitives: &[egui::ClippedPrimitive],
+) -> u64 {
+	let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+	let mut mix = |v: u64| {
+		h ^= v;
+		h = h.wrapping_mul(0x0000_0100_0000_01b3);
+	};
+	mix(width as u64);
+	mix(height as u64);
+	mix(ppp.to_bits() as u64);
+	mix(u32::from_le_bytes(clear.to_array()) as u64);
+	mix(primitives.len() as u64);
+	for cp in primitives {
+		mix(cp.clip_rect.min.x.to_bits() as u64);
+		mix(cp.clip_rect.min.y.to_bits() as u64);
+		mix(cp.clip_rect.max.x.to_bits() as u64);
+		mix(cp.clip_rect.max.y.to_bits() as u64);
+		if let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive {
+			match mesh.texture_id {
+				egui::TextureId::Managed(id) => {
+					mix(1);
+					mix(id);
+				}
+				egui::TextureId::User(id) => {
+					mix(2);
+					mix(id);
+				}
+			}
+			mix(mesh.indices.len() as u64);
+			for &idx in &mesh.indices {
+				mix(idx as u64);
+			}
+			mix(mesh.vertices.len() as u64);
+			for v in &mesh.vertices {
+				mix(v.pos.x.to_bits() as u64);
+				mix(v.pos.y.to_bits() as u64);
+				mix(v.uv.x.to_bits() as u64);
+				mix(v.uv.y.to_bits() as u64);
+				mix(u32::from_le_bytes(v.color.to_array()) as u64);
+			}
+		}
+	}
+	h
 }

@@ -48,8 +48,24 @@ public final class Extractor {
         if (tracks.isEmpty()) throw new IOException("再生できる曲がありません。公開設定を確認してください。");
         return new Playlist(info.getName(), tracks);
     }
+    static boolean isUnavailableTitle(String title) {
+        if (title == null) return false;
+        String t = title.trim();
+        if (t.isEmpty()) return false;
+        if (t.startsWith("[") && t.endsWith("]") && t.length() >= 2) {
+            t = t.substring(1, t.length() - 1).trim();
+        }
+        String lower = t.toLowerCase(java.util.Locale.ROOT);
+        return lower.equals("deleted video")
+            || lower.equals("private video")
+            || lower.equals("unavailable video")
+            || t.equals("削除された動画")
+            || t.equals("非公開動画")
+            || t.equals("利用できない動画");
+    }
     private static void append(List<Track> out, List<StreamInfoItem> items) {
         for (StreamInfoItem item : items) {
+            if (isUnavailableTitle(item.getName())) continue;
             try { out.add(new Track(item.getName(), Urls.track(item.getUrl()))); }
             catch (IllegalArgumentException ignored) { }
         }

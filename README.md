@@ -1,8 +1,8 @@
-# Eco Music 0.3.0
+# Eco Music 0.3.1
 
 YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の超省メモリプレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中の動画サムネイルのみを1枚ずつ軽量表示します。
-LinuxアプリはRust（egui + ピクセルパーフェクトなレガシーLinux調GUI + Pure-Rust CPUソフトウェア描画 + インプロセス WebM/Opus 再生エンジン）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバや常駐 `mpv` プロセスを一切使わずに再生できます（定常再生時 **RSS 22.2 MiB / PSS 14.3 MiB / 平均CPU 1.7%**）。
+LinuxアプリはRust（egui + ピクセルパーフェクトなレガシーLinux調GUI + Pure-Rust CPUソフトウェア描画 + インプロセス WebM/Opus 再生エンジン）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバや常駐 `mpv` プロセスを一切使わずに再生できます（定常再生時 **RSS 23.2 MiB / PSS 14.9 MiB / 平均CPU 2.4%**）。
 Googleの公式クライアントではありません。
 
 ## 機能と範囲
@@ -10,8 +10,8 @@ Googleの公式クライアントではありません。
 | 項目 | Linux | Android |
 |---|---|---|
 | 実装 | Rust（egui + CPUソフトウェア描画 + インプロセス WebM/Opus） | Java / Android標準View |
-| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + ALSA/PulseAudio（非Opus時は `mpv` フォールバック） | Media3 ExoPlayer（映像・字幕トラック無効） |
-| YouTube抽出 | 単発 `yt-dlp`（`--lazy-playlist` ストリーミング取得・次曲URL先行解決） | NewPipeExtractor |
+| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + PipeWire-Pulse/ALSA（非Opus時は `ffmpeg`/`mpv` フォールバック） | Media3 ExoPlayer（映像・字幕トラック無効） |
+| YouTube抽出 | 単発 `yt-dlp`（`--lazy-playlist` ストリーミング取得・削除/非公開動画自動除外・次曲URL先行解決） | NewPipeExtractor（削除/非公開動画自動除外） |
 | サムネイル表示 | 再生中の1曲のみ（`curl` + `zune-jpeg`、最大160×90・約57KiB、停止時に即解放） | 再生中の1曲のみ（OkHttp共有 + `RGB_565`・約115KiB、停止・非表示時に解放） |
 | 再生リスト | URL取得・登録・選択・削除、最大200件、起動引数（`--play <URL>`）対応 | 同左、共有メニューからURL受付 |
 | 曲数 | 無制限（リスト全件をストリーミング取得） | 無制限（全ページを取得） |
@@ -37,8 +37,8 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 依存パッケージを導入します。
 
 ```sh
-sudo pacman -Syu --needed yt-dlp curl opus alsa-lib noto-fonts-cjk
-# 非Opusフォールバック用（任意）: mpv
+sudo pacman -Syu --needed yt-dlp curl opus libpulse alsa-lib noto-fonts-cjk
+# 非Opusフォールバック用（任意）: ffmpeg mpv
 ```
 
 ソースから実行する場合（Rust 1.85以上）:
@@ -58,7 +58,7 @@ cargo build --release
 makepkg -si
 ```
 
-既に `eco-music-0.3.0-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.3.0-1-x86_64.pkg.tar.zst` でも導入できます。
+既に `eco-music-0.3.1-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.3.1-1-x86_64.pkg.tar.zst` でも導入できます。
 アプリケーションメニューの「Eco Music」から起動できます。バイナリは`/usr/bin/eco-music`、
 デスクトップエントリは`/usr/share/applications/dev.sapi.eco-music.desktop`に配置されます。
 

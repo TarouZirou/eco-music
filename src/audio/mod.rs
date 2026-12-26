@@ -18,9 +18,13 @@ use opus::{MAX_FRAME_SAMPLES, OPUS_CHANNELS, OpusDecoder};
 use output::AudioSink;
 use resolver::ResolvedTrack;
 use serde_json::json;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use stream::ChunkedHttpsStream;
 use webm::WebmDemuxer;
 
@@ -46,6 +50,7 @@ pub fn native_available() -> bool {
 pub struct AudioEngine {
 	cmd_tx: Option<Sender<AudioCommand>>,
 	track_cancel: Arc<AtomicBool>,
+	prefetch_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 	pause_state: Arc<(Mutex<bool>, Condvar)>,
 	worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -54,21 +59,25 @@ impl AudioEngine {
 	pub fn start(events: Sender<EcoEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
 		let (tx, rx) = mpsc::channel::<AudioCommand>();
 		let track_cancel = Arc::new(AtomicBool::new(false));
+		let prefetch_cancel = Arc::new(Mutex::new(None));
 		let pause_state = Arc::new((Mutex::new(false), Condvar::new()));
 		let tc = Arc::clone(&track_cancel);
+		let pfc = Arc::clone(&prefetch_cancel);
 		let ps = Arc::clone(&pause_state);
 		let worker = std::thread::spawn(move || {
-			engine_loop(rx, events, wake, tc, ps);
+			engine_loop(rx, events, wake, tc, pfc, ps);
 		});
 		Self {
 			cmd_tx: Some(tx),
 			track_cancel,
+			prefetch_cancel,
 			pause_state,
 			worker: Some(worker),
 		}
 	}
 
 	pub fn load_queue(&self, tracks: Vec<Track>, repeat: bool) {
+		self.cancel_prefetch();
 		self.interrupt_current();
 		if let Some(tx) = &self.cmd_tx {
 			let _ = tx.send(AudioCommand::LoadQueue { tracks, repeat });
@@ -103,6 +112,7 @@ impl AudioEngine {
 	}
 
 	pub fn stop(&self) {
+		self.cancel_prefetch();
 		self.interrupt_current();
 		if let Some(tx) = &self.cmd_tx {
 			let _ = tx.send(AudioCommand::Stop);
@@ -110,12 +120,19 @@ impl AudioEngine {
 	}
 
 	pub fn close(&mut self) {
+		self.cancel_prefetch();
 		self.interrupt_current();
 		if let Some(tx) = self.cmd_tx.take() {
 			let _ = tx.send(AudioCommand::Quit);
 		}
 		if let Some(worker) = self.worker.take() {
 			let _ = worker.join();
+		}
+	}
+
+	fn cancel_prefetch(&self) {
+		if let Some(cancel) = self.prefetch_cancel.lock().unwrap().as_ref() {
+			cancel.store(true, Ordering::SeqCst);
 		}
 	}
 
@@ -161,6 +178,7 @@ fn engine_loop(
 	events: Sender<EcoEvent>,
 	wake: Arc<dyn Fn() + Send + Sync>,
 	track_cancel: Arc<AtomicBool>,
+	prefetch_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 	pause_state: Arc<(Mutex<bool>, Condvar)>,
 ) {
 	let mut queue: Vec<Track> = Vec::new();
@@ -241,11 +259,26 @@ fn engine_loop(
 		emit_mpv_prop(&events, wake.as_ref(), "duration", json!(0.0));
 
 		// 先行解決済みの次曲キャッシュがあれば再利用する
+		*prefetch_cancel.lock().unwrap() = None;
 		let resolved = match prefetch.take() {
-			Some(pf) if pf.id == current_track.id => match pf.handle.join() {
-				Ok(res) => res,
-				Err(_) => resolver::resolve_track(current_track.id, &track_cancel),
-			},
+			Some(pf) if pf.id == current_track.id => {
+				while !pf.handle.is_finished() {
+					if track_cancel.load(Ordering::Relaxed) {
+						pf.cancel.store(true, Ordering::SeqCst);
+						break;
+					}
+					std::thread::sleep(Duration::from_millis(25));
+				}
+				if track_cancel.load(Ordering::Relaxed) {
+					let _ = pf.handle.join();
+					Err("キャンセルされました")
+				} else {
+					match pf.handle.join() {
+						Ok(res) => res,
+						Err(_) => resolver::resolve_track(current_track.id, &track_cancel),
+					}
+				}
+			}
 			Some(pf) => {
 				pf.cancel.store(true, Ordering::SeqCst);
 				let _ = pf.handle.join();
@@ -286,6 +319,7 @@ fn engine_loop(
 		if let Some(ni) = next_idx {
 			let next_id = queue[ni].id;
 			let pf_cancel = Arc::new(AtomicBool::new(false));
+			*prefetch_cancel.lock().unwrap() = Some(Arc::clone(&pf_cancel));
 			let pf_cancel_w = Arc::clone(&pf_cancel);
 			let handle = std::thread::spawn(move || resolver::resolve_track(next_id, &pf_cancel_w));
 			prefetch = Some(PrefetchState {
@@ -298,8 +332,7 @@ fn engine_loop(
 		let outcome = if resolved.is_webm_opus {
 			play_webm_opus(&resolved, &events, &wake, &track_cancel, &pause_state)
 		} else {
-			// 非WebM/Opusの稀な曲はスキップ通知
-			PlayOutcome::Error
+			play_ffmpeg_pcm(&resolved, &events, &wake, &track_cancel, &pause_state)
 		};
 
 		match outcome {
@@ -321,6 +354,7 @@ fn engine_loop(
 		crate::trim_heap();
 	}
 
+	*prefetch_cancel.lock().unwrap() = None;
 	if let Some(pf) = prefetch.take() {
 		pf.cancel.store(true, Ordering::SeqCst);
 		let _ = pf.handle.join();
@@ -358,6 +392,10 @@ fn apply_command(
 					*index += 1;
 				} else if *repeat {
 					*index = 0;
+				} else {
+					*playing = false;
+					emit_mpv_event(events, wake, json!({"event": "idle"}));
+					crate::trim_heap();
 				}
 			}
 			true
@@ -418,6 +456,8 @@ fn play_webm_opus(
 	let wake_cb = Arc::clone(wake);
 	let stream = ChunkedHttpsStream::start(
 		track.stream_url.clone(),
+		track.user_agent.clone(),
+		track.ip_family,
 		track.content_length,
 		Arc::clone(cancel),
 		Some(Box::new(move |buffering| {
@@ -484,6 +524,7 @@ fn play_webm_opus(
 				return if cancel.load(Ordering::Relaxed) {
 					PlayOutcome::Interrupted
 				} else if started {
+					sink.drain();
 					PlayOutcome::Finished
 				} else {
 					PlayOutcome::Error
@@ -497,5 +538,165 @@ fn play_webm_opus(
 				};
 			}
 		}
+	}
+}
+
+/// WebM/Opus 以外の稀な音声形式（M4A/AAC 等）向けの単発 `ffmpeg` PCM フォールバック。
+fn play_ffmpeg_pcm(
+	track: &ResolvedTrack,
+	events: &Sender<EcoEvent>,
+	wake: &Arc<dyn Fn() + Send + Sync>,
+	cancel: &Arc<AtomicBool>,
+	pause_state: &Arc<(Mutex<bool>, Condvar)>,
+) -> PlayOutcome {
+	if player::find_executable("ffmpeg").is_none() {
+		return PlayOutcome::Error;
+	}
+	let Some(mut sink) = AudioSink::open() else {
+		return PlayOutcome::Error;
+	};
+	let mut cmd = Command::new("ffmpeg");
+	cmd
+		.args([
+			"-v", "error", "-nostdin", "-i", "pipe:0", "-vn", "-f", "s16le", "-ac", "2", "-ar",
+			"48000", "pipe:1",
+		])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.process_group(0);
+	let Ok(mut child) = cmd.spawn() else {
+		return PlayOutcome::Error;
+	};
+	let pid = child.id() as libc::pid_t;
+	let Some(mut stdin) = child.stdin.take() else {
+		unsafe {
+			libc::kill(-pid, libc::SIGKILL);
+		}
+		let _ = child.wait();
+		return PlayOutcome::Error;
+	};
+	let Some(mut stdout) = child.stdout.take() else {
+		unsafe {
+			libc::kill(-pid, libc::SIGKILL);
+		}
+		let _ = child.wait();
+		return PlayOutcome::Error;
+	};
+
+	let ev_cb = events.clone();
+	let wake_cb = Arc::clone(wake);
+	let feeder_cancel = Arc::new(AtomicBool::new(false));
+	let mut stream = ChunkedHttpsStream::start(
+		track.stream_url.clone(),
+		track.user_agent.clone(),
+		track.ip_family,
+		track.content_length,
+		Arc::clone(&feeder_cancel),
+		Some(Box::new(move |buffering| {
+			emit_mpv_prop(&ev_cb, wake_cb.as_ref(), "paused-for-cache", json!(buffering));
+		})),
+	);
+	let parent_cancel = Arc::clone(cancel);
+	let fc_w = Arc::clone(&feeder_cancel);
+	let feeder = std::thread::spawn(move || {
+		let mut buf = [0u8; 16 * 1024];
+		while !parent_cancel.load(Ordering::Relaxed) && !fc_w.load(Ordering::Relaxed) {
+			match stream.read(&mut buf) {
+				Ok(0) | Err(_) => break,
+				Ok(n) => {
+					if stdin.write_all(&buf[..n]).is_err() {
+						break;
+					}
+				}
+			}
+		}
+		drop(stdin);
+		drop(stream);
+	});
+
+	// 20ms = 960 frames * 2ch * 2bytes = 3840 bytes
+	let mut raw = [0u8; 3840];
+	let mut pcm = [0i16; 960 * 2];
+	let mut started = false;
+	let mut total_frames: u64 = 0;
+	let mut last_sec: Option<u64> = None;
+	let mut outcome = PlayOutcome::Finished;
+
+	loop {
+		if cancel.load(Ordering::Relaxed) {
+			outcome = PlayOutcome::Interrupted;
+			break;
+		}
+		{
+			let (lock, cv) = &**pause_state;
+			let mut paused = lock.lock().unwrap();
+			if *paused {
+				sink.drop_buffered();
+				emit_mpv_prop(events, wake.as_ref(), "pause", json!(true));
+				while *paused && !cancel.load(Ordering::Relaxed) {
+					paused = cv.wait(paused).unwrap();
+				}
+				if cancel.load(Ordering::Relaxed) {
+					outcome = PlayOutcome::Interrupted;
+					break;
+				}
+				emit_mpv_prop(events, wake.as_ref(), "pause", json!(false));
+			}
+		}
+		let mut filled = 0;
+		while filled < raw.len() {
+			match stdout.read(&mut raw[filled..]) {
+				Ok(0) => break,
+				Ok(n) => filled += n,
+				Err(_) => {
+					filled = 0;
+					outcome = PlayOutcome::Error;
+					break;
+				}
+			}
+		}
+		let frames = filled / 4;
+		if frames == 0 {
+			if !started && !matches!(outcome, PlayOutcome::Interrupted) {
+				outcome = PlayOutcome::Error;
+			}
+			break;
+		}
+		for i in 0..frames * 2 {
+			let s = i16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+			pcm[i] = (s as f32 * VOLUME_SCALE) as i16;
+		}
+		if !started {
+			started = true;
+			emit_mpv_event(events, wake.as_ref(), json!({"event": "file-loaded"}));
+		}
+		if !sink.write_frames(&pcm[..frames * 2], frames) {
+			outcome = PlayOutcome::Error;
+			break;
+		}
+		total_frames += frames as u64;
+		let sec = total_frames / 48_000;
+		if last_sec != Some(sec) {
+			last_sec = Some(sec);
+			emit_mpv_prop(events, wake.as_ref(), "time-pos", json!(sec as f64));
+		}
+	}
+
+	feeder_cancel.store(true, Ordering::SeqCst);
+	unsafe {
+		libc::kill(-pid, libc::SIGKILL);
+	}
+	drop(stdout);
+	let _ = child.wait();
+	let _ = feeder.join();
+
+	if cancel.load(Ordering::Relaxed) {
+		PlayOutcome::Interrupted
+	} else {
+		if matches!(outcome, PlayOutcome::Finished) && started {
+			sink.drain();
+		}
+		outcome
 	}
 }

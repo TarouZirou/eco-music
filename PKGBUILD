@@ -2,7 +2,7 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='YouTube Musicの公開・限定公開再生リストを聴く、超省メモリ・サムネイル対応レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')
@@ -12,18 +12,20 @@ depends=(
   'yt-dlp'
   'curl'             # 音声チャンク取得・再生中サムネイル取得用
   'opus'             # インプロセスOpusデコード用（libopus.so.0）
-  'alsa-lib'         # 省メモリPCM音声出力用（libasound.so.2）
+  'libpulse'         # PipeWire-Pulse / PulseAudio 標準出力先への自動ルーティング（libpulse-simple.so.0）
+  'alsa-lib'         # PulseAudio 非稼働環境向け ALSA フォールバック（libasound.so.2）
   'noto-fonts-cjk'   # 日本語UI表示用フォント（mmap読み込み）
   'hicolor-icon-theme'
 )
 makedepends=('cargo')
 optdepends=(
   'deno: yt-dlpのEJSによる署名解決が必要な場合'
+  'ffmpeg: WebM/Opus以外の稀な音声形式（M4A等）のフォールバック再生用'
   'mpv: libopus未使用環境でのフォールバック再生用'
 )
 options=('!debug')  # Cargo.tomlのstrip=trueによりバイナリはstrip済み
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('a0b7518e72e06850cb9efa6497f2b076a6757f53862370e1ea245393455b0489')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"

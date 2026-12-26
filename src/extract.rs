@@ -87,7 +87,32 @@ impl Track {
 	}
 }
 
-/// JSON値が文字列のときのみ `Some(String)` を返し、それ以外の型(数値・null・オブジェクト等)は無視する。
+/// 削除済み・非公開など再生不能な動画タイトルかを判定する。
+pub fn is_unavailable_title(title: &str) -> bool {
+	let trimmed = title.trim();
+	if trimmed.is_empty() {
+		return false;
+	}
+	let stripped = trimmed
+		.strip_prefix('[')
+		.and_then(|s| s.strip_suffix(']'))
+		.unwrap_or(trimmed)
+		.trim();
+	matches!(
+		stripped.to_ascii_lowercase().as_str(),
+		"deleted video" | "private video" | "unavailable video"
+	) || matches!(stripped, "削除された動画" | "非公開動画" | "利用できない動画")
+}
+
+/// 再生不能な公開設定かを判定する。
+fn is_unavailable_status(availability: Option<&str>) -> bool {
+	matches!(
+		availability,
+		Some("private" | "needs_auth" | "subscriber_only" | "premium_only")
+	)
+}
+
+/// 文字列以外の JSON 値（null, 数値, 配列等）を無視して `None` にするデシリアライザ。
 fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
 	D: Deserializer<'de>,
@@ -156,6 +181,8 @@ struct RawEntry {
 	id: Option<String>,
 	#[serde(default, deserialize_with = "deserialize_opt_string")]
 	title: Option<String>,
+	#[serde(default, deserialize_with = "deserialize_opt_string")]
+	availability: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +201,8 @@ struct CompactLine {
 	i: Option<String>,
 	#[serde(default, deserialize_with = "deserialize_opt_string")]
 	t: Option<String>,
+	#[serde(default, deserialize_with = "deserialize_opt_string")]
+	a: Option<String>,
 }
 
 /// 外部yt-dlpをストリーミングモードで呼び出して再生リストを全件取得する。
@@ -197,7 +226,7 @@ pub fn load_playlist(
 			"--retries",
 			"2",
 			"--print",
-			r#"{"p":%(playlist_title)j,"i":%(id)j,"t":%(title)j}"#,
+			r#"{"p":%(playlist_title|"")j,"i":%(id|"")j,"t":%(title|"")j,"a":%(availability|"")j}"#,
 			"--",
 		])
 		.arg(&url);
@@ -217,9 +246,17 @@ fn push_compact_line(line: &str, playlist_title: &mut Option<String>, tracks: &m
 	{
 		*playlist_title = Some(p);
 	}
+	if is_unavailable_status(row.a.as_deref()) {
+		return;
+	}
 	let Some(id) = row.i else {
 		return;
 	};
+	if let Some(raw_title) = row.t.as_deref()
+		&& is_unavailable_title(raw_title)
+	{
+		return;
+	}
 	let title = row
 		.t
 		.filter(|s| !s.is_empty() && s != "NA")
@@ -444,9 +481,17 @@ pub fn parse_playlist(json: &str) -> Result<(String, Vec<Track>), ExtractError> 
 		.unwrap_or_else(|| "Playlist".to_owned());
 	let mut tracks = Vec::with_capacity(data.entries.len());
 	for entry in data.entries.into_iter().flatten() {
+		if is_unavailable_status(entry.availability.as_deref()) {
+			continue;
+		}
 		let Some(id) = entry.id else {
 			continue;
 		};
+		if let Some(raw_title) = entry.title.as_deref()
+			&& is_unavailable_title(raw_title)
+		{
+			continue;
+		}
 		let track_title = entry
 			.title
 			.filter(|s| !s.is_empty())
@@ -596,5 +641,46 @@ mod tests {
 			tracks[0].thumbnail_url(),
 			"https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg"
 		);
+	}
+
+	#[test]
+	fn filters_deleted_and_private_videos() {
+		let lines = concat!(
+			r#"{"p":"Fav","i":"11111111111","t":"[Deleted video]","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"22222222222","t":"[Private video]","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"33333333333","t":"[Deleted Video]","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"44444444444","t":"[Private Video]","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"55555555555","t":"[Unavailable video]","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"66666666666","t":"削除された動画","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"77777777777","t":"[非公開動画]","a":null}"#,
+			"\n",
+			r#"{"p":"Fav","i":"88888888888","t":"Secret Track","a":"private"}"#,
+			"\n",
+			r#"{"p":"Fav","i":"99999999999","t":"Members Only","a":"subscriber_only"}"#,
+			"\n",
+			r#"{"p":"Fav","i":"abcdefghijk","t":"Playable Song","a":"public"}"#,
+			"\n",
+		);
+		let (title, tracks) = parse_playlist_lines(lines).unwrap();
+		assert_eq!(title, "Fav");
+		assert_eq!(tracks.len(), 1);
+		assert_eq!(tracks[0].id_str(), "abcdefghijk");
+		assert_eq!(&*tracks[0].title, "Playable Song");
+
+		let json = r#"{"title":"Fav","entries":[
+			{"id":"11111111111","title":"[Deleted video]"},
+			{"id":"22222222222","title":"[Private video]"},
+			{"id":"33333333333","title":"Members","availability":"needs_auth"},
+			{"id":"abcdefghijk","title":"Playable Song","availability":"public"}
+		]}"#;
+		let (_, parsed) = parse_playlist(json).unwrap();
+		assert_eq!(parsed.len(), 1);
+		assert_eq!(parsed[0].id_str(), "abcdefghijk");
 	}
 }
