@@ -23,7 +23,7 @@ optdepends=(
 )
 options=('!debug')  # Cargo.tomlのstrip=trueによりバイナリはstrip済み
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('a0b7518e72e06850cb9efa6497f2b076a6757f53862370e1ea245393455b0489')
 
 prepare() {
   cd "$pkgname-$pkgver"

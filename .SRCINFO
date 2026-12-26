@@ -1,0 +1,22 @@
+pkgbase = eco-music
+	pkgdesc = YouTube Musicの公開・限定公開再生リストを聴く、超省メモリ・サムネイル対応レガシーGUIプレーヤー
+	pkgver = 0.3.0
+	pkgrel = 1
+	url = https://github.com/TarouZirou/eco-music
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	depends = yt-dlp
+	depends = curl
+	depends = opus
+	depends = alsa-lib
+	depends = noto-fonts-cjk
+	depends = hicolor-icon-theme
+	optdepends = deno: yt-dlpのEJSによる署名解決が必要な場合
+	optdepends = mpv: libopus未使用環境でのフォールバック再生用
+	options = !debug
+	source = eco-music-0.3.0.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v0.3.0.tar.gz
+	sha256sums = a0b7518e72e06850cb9efa6497f2b076a6757f53862370e1ea245393455b0489
+
+pkgname = eco-music

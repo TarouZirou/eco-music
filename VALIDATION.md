@@ -27,6 +27,7 @@
 - **検証**:
   - `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
   - `cargo test --release --locked --offline`: **44 件通過**（WebM デマルチプレクサ、Opus 初期化、clen 解析、サムネイル縮小・デコード、CPU ラスタライザ、レガシー GUI 実レンダリング、ヘッドレス UI、mpv IPC プロセス試験を含む）。
+  - `eco-music 0.3.0-1`: GitHub `v0.3.0` tarball の SHA-256 検証、`makepkg --noconfirm` による `prepare` / `build` / `check`（44 件通過） / `package` を通過（圧縮 2.59 MiB / インストール容量 5.68 MiB）。`.SRCINFO` を生成済み。
   - ご提示の再生リスト `https://www.youtube.com/playlist?list=PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu` で実再生・実サムネイル表示・定常メモリ/CPU を実測確認済み。
 
 ## 0.2.1の変更と検証
