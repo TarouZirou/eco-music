@@ -2,21 +2,28 @@
 name = "eco-music"
 version = "0.2.1"
 edition = "2024"
-description = "YouTube Musicの公開・限定公開再生リストを聴く音声専用プレーヤー（egui UI・mpv IPC）"
+description = "YouTube Musicの公開・限定公開再生リストを聴く音声専用プレーヤー（egui UI・CPU描画・mpv IPC）"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/TarouZirou/eco-music"
 keywords = ["music", "youtube", "mpv", "audio"]
 categories = ["multimedia::audio"]
 
 [dependencies]
-eframe = "0.36.1"
-egui = "0.36.1"
+egui = { version = "0.36.1", default-features = false }
+egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
 libc = "0.2.189"
 rand = "0.10.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 url = "2.5.8"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
+zune-core = { version = "0.5.3", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "x86", "neon"] }
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
 strip = true

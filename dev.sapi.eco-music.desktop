@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Eco Music
-Comment=音声専用の軽量プレーヤー
+Comment=省メモリ・サムネイル対応の音声プレーヤー
 Exec=eco-music
 Icon=audio-x-generic
 Terminal=false

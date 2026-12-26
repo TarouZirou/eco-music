@@ -1,5 +1,9 @@
 //! mpvの起動とJSON IPC（Unixソケット）による制御。`linux.py` の `Player` 相当。
-//! 改善点: mpvを独立プロセスグループで起動し、終了時に yt-dlp 子プロセスごと確実に停止する。
+//! 省メモリ・省CPU最適化:
+//! - 音声専用で不要な組込みLuaスクリプト（OSC/stats/console/select等）や映像・字幕系を無効化。
+//! - IPCライターをブロッキング待ちにして50msポーリングを廃止。
+//! - `time-pos` イベントを整数秒単位で間引き、再生中のIPC通知とUI再描画を1Hzに抑制。
+//! - `path` プロパティを監視して再生中動画のサムネイル取得に連携。
 
 use crate::EcoEvent;
 use serde_json::Value;
@@ -11,15 +15,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const OBSERVE: [&str; 5] = [
+const OBSERVE: [&str; 6] = [
 	"media-title",
 	"pause",
 	"time-pos",
 	"duration",
 	"paused-for-cache",
+	"path",
 ];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,21 +79,78 @@ impl Drop for PlayerHandle {
 	}
 }
 
-/// mpvへ渡す引数列（`core.py` の `mpv_args` 相当）。
+/// 導入済みmpvが対応する追加の軽量化オプションを1度だけ検出する。
+fn optional_script_flags() -> &'static Vec<String> {
+	static FLAGS: OnceLock<Vec<String>> = OnceLock::new();
+	FLAGS.get_or_init(|| {
+		let Ok(out) = Command::new("mpv")
+			.arg("--list-options")
+			.stdin(Stdio::null())
+			.stderr(Stdio::null())
+			.output()
+		else {
+			return Vec::new();
+		};
+		let text = String::from_utf8_lossy(&out.stdout);
+		let has = |opt: &str| {
+			text
+				.lines()
+				.any(|l| l.trim_start().starts_with(opt))
+		};
+		let mut flags = Vec::new();
+		if has("--load-console ") {
+			flags.push("--load-console=no".to_owned());
+		} else if has("--load-osd-console ") {
+			flags.push("--load-osd-console=no".to_owned());
+		}
+		for (probe, flag) in [
+			("--load-select ", "--load-select=no"),
+			("--load-positioning ", "--load-positioning=no"),
+			("--load-commands ", "--load-commands=no"),
+			("--load-context-menu ", "--load-context-menu=no"),
+			("--cover-art-auto ", "--cover-art-auto=no"),
+			("--audio-reversal-buffer ", "--audio-reversal-buffer=0"),
+		] {
+			if has(probe) {
+				flags.push(flag.to_owned());
+			}
+		}
+		flags
+	})
+}
+
+/// mpvへ渡す引数列（音声専用・省メモリ設定）。
 pub fn mpv_args(socket: &Path) -> Vec<String> {
 	let s = socket.to_string_lossy().into_owned();
-	[
+	let mut args: Vec<String> = [
 		"--no-config",
 		"--idle=yes",
 		"--no-video",
+		"--vid=no",
+		"--vo=null",
+		"--sid=no",
+		"--sub-auto=no",
+		"--audio-file-auto=no",
 		"--no-terminal",
+		"--osc=no",
+		"--osd-level=0",
+		"--no-osd-bar",
+		"--video-osd=no",
+		"--load-stats-overlay=no",
+		"--load-auto-profiles=no",
+		"--no-input-default-bindings",
+		"--no-input-vo-keyboard",
+		"--no-input-cursor",
+		"--no-input-media-keys",
+		"--ad-lavc-threads=1",
+		"--cache-on-disk=no",
 		&format!("--input-ipc-server={s}"),
 		"--ytdl=yes",
-		"--ytdl-format=bestaudio[abr<=128]/bestaudio",
+		"--ytdl-format=bestaudio[abr<=128][acodec*=opus]/bestaudio[abr<=128]/bestaudio",
 		"--cache=yes",
 		"--cache-secs=90",
-		"--demuxer-max-bytes=8MiB",
-		"--demuxer-max-back-bytes=1MiB",
+		"--demuxer-max-bytes=4MiB",
+		"--demuxer-max-back-bytes=256KiB",
 		"--cache-pause=yes",
 		"--cache-pause-wait=3",
 		"--prefetch-playlist=yes",
@@ -99,7 +161,9 @@ pub fn mpv_args(socket: &Path) -> Vec<String> {
 	]
 	.into_iter()
 	.map(str::to_owned)
-	.collect()
+	.collect();
+	args.extend(optional_script_flags().iter().cloned());
+	args
 }
 
 /// PATH上の実行ファイルを探す（shutil.which 相当）。
@@ -115,6 +179,11 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
 		})
 }
 
+/// 必須ツール（mpv と yt-dlp）が両方見つかるか確認する。
+pub fn has_required_tools() -> bool {
+	find_executable("mpv").is_some() && find_executable("yt-dlp").is_some()
+}
+
 fn send_event(events: &Sender<EcoEvent>, repaint: &dyn Fn(), event: EcoEvent) {
 	if events.send(event).is_ok() {
 		repaint();
@@ -126,7 +195,7 @@ pub fn start(
 	events: Sender<EcoEvent>,
 	repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<PlayerHandle> {
-	if find_executable("mpv").is_none() || find_executable("yt-dlp").is_none() {
+	if !has_required_tools() {
 		send_event(
 			&events,
 			repaint.as_ref(),
@@ -200,6 +269,39 @@ where
 		lifecycle: Some(lifecycle),
 		connection,
 	})
+}
+
+fn should_forward_mpv_event(value: &Value, last_time_sec: &mut Option<u64>) -> bool {
+	let Some(obj) = value.as_object() else {
+		return false;
+	};
+	match obj.get("event").and_then(Value::as_str) {
+		Some("property-change") => {
+			let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+			if name == "time-pos" {
+				let sec = obj
+					.get("data")
+					.and_then(Value::as_f64)
+					.map(|s| s.max(0.0) as u64);
+				if *last_time_sec == sec {
+					return false;
+				}
+				*last_time_sec = sec;
+				return true;
+			}
+			if name == "path" {
+				*last_time_sec = None;
+			}
+			true
+		}
+		Some("file-loaded") | Some("idle") | Some("end-file") => {
+			*last_time_sec = None;
+			true
+		}
+		// 応答のみの {"error":"success"} 等はUIへ送らず再描画を避ける
+		None => false,
+		_ => false,
+	}
 }
 
 fn run_lifecycle<F>(
@@ -290,8 +392,9 @@ fn run_lifecycle<F>(
 	send_event(&events, repaint.as_ref(), EcoEvent::Ready);
 
 	// イベント読み取りループ。終了時（quit・mpv死亡）に抜ける。
-	let mut reader = BufReader::new(stream);
+	let mut reader = BufReader::with_capacity(4096, stream);
 	let mut line = String::new();
+	let mut last_time_sec: Option<u64> = None;
 	loop {
 		line.clear();
 		match reader.read_line(&mut line) {
@@ -300,7 +403,9 @@ fn run_lifecycle<F>(
 				if closed.load(Ordering::SeqCst) {
 					break;
 				}
-				if let Ok(value) = serde_json::from_str::<Value>(&line) {
+				if let Ok(value) = serde_json::from_str::<Value>(&line)
+					&& should_forward_mpv_event(&value, &mut last_time_sec)
+				{
 					send_event(&events, repaint.as_ref(), EcoEvent::Mpv(value));
 				}
 			}
@@ -329,9 +434,15 @@ fn spawn_writer(
 	closed: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
 	std::thread::spawn(move || {
-		while !closed.load(Ordering::SeqCst) {
-			match rx.recv_timeout(Duration::from_millis(50)) {
-				Ok(PlayerCommand::Run(value)) => {
+		// ブロッキング受信により待機時のポーリング起床をゼロにする
+		while let Ok(cmd) = rx.recv() {
+			if closed.load(Ordering::SeqCst) {
+				let _ = writer.write_all(b"{\"command\":[\"quit\"]}\n");
+				let _ = writer.shutdown(std::net::Shutdown::Both);
+				break;
+			}
+			match cmd {
+				PlayerCommand::Run(value) => {
 					let mut line =
 						serde_json::to_string(&serde_json::json!({ "command": value })).unwrap_or_default();
 					line.push('\n');
@@ -347,18 +458,14 @@ fn spawn_writer(
 						break;
 					}
 				}
-				Ok(PlayerCommand::Quit) => {
+				PlayerCommand::Quit => {
 					let _ = writer.write_all(b"{\"command\":[\"quit\"]}\n");
-					let _ = writer.shutdown(std::net::Shutdown::Both);
-					break;
-				}
-				Err(mpsc::RecvTimeoutError::Timeout) => continue,
-				Err(mpsc::RecvTimeoutError::Disconnected) => {
 					let _ = writer.shutdown(std::net::Shutdown::Both);
 					break;
 				}
 			}
 		}
+		let _ = writer.shutdown(std::net::Shutdown::Both);
 	})
 }
 
@@ -382,7 +489,7 @@ fn connect_with_retry(
 		if Instant::now() >= deadline {
 			return Err("mpv の起動がタイムアウトしました".into());
 		}
-		std::thread::sleep(Duration::from_millis(50));
+		std::thread::sleep(Duration::from_millis(25));
 	}
 }
 
@@ -449,7 +556,30 @@ fn kill_child(child: &mut Child) {
 			let _ = child.kill();
 			break;
 		}
-		std::thread::sleep(Duration::from_millis(50));
+		std::thread::sleep(Duration::from_millis(25));
 	}
 	let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn time_pos_is_throttled_to_whole_seconds() {
+		let mut last = None;
+		let ev = |sec: f64| {
+			serde_json::json!({"event": "property-change", "name": "time-pos", "data": sec})
+		};
+		assert!(should_forward_mpv_event(&ev(1.1), &mut last));
+		assert!(!should_forward_mpv_event(&ev(1.4), &mut last));
+		assert!(!should_forward_mpv_event(&ev(1.95), &mut last));
+		assert!(should_forward_mpv_event(&ev(2.0), &mut last));
+		// ファイル切替でリセットされる
+		assert!(should_forward_mpv_event(
+			&serde_json::json!({"event": "file-loaded"}),
+			&mut last
+		));
+		assert!(should_forward_mpv_event(&ev(2.0), &mut last));
+	}
 }

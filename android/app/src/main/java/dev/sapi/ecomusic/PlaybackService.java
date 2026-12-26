@@ -15,6 +15,8 @@ import androidx.media3.datasource.ResolvingDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 import com.google.common.util.concurrent.Futures;
@@ -37,15 +39,22 @@ public final class PlaybackService extends MediaSessionService {
     @Override public void onCreate() {
         super.onCreate();
         var http = new DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 EcoMusic/0.1")
+            .setUserAgent("Mozilla/5.0 EcoMusic/0.2")
             .setConnectTimeoutMs(15000).setReadTimeoutMs(20000);
         var resolving = new ResolvingDataSource.Factory(http, spec -> spec.withUri(Extractor.resolve(spec.uri.toString())));
+        var allocator = new DefaultAllocator(true, 32 * 1024);
         var buffers = new DefaultLoadControl.Builder()
+            .setAllocator(allocator)
             .setBufferDurationsMs(15000, 90000, 1500, 5000)
-            .setTargetBufferBytes(8 * 1024 * 1024)
+            .setTargetBufferBytes(4 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(0, false).build();
+        var trackSelector = new DefaultTrackSelector(this);
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true));
         player = new ExoPlayer.Builder(this)
+            .setTrackSelector(trackSelector)
             .setMediaSourceFactory(new DefaultMediaSourceFactory(resolving))
             .setLoadControl(buffers).build();
         player.setAudioAttributes(new AudioAttributes.Builder()

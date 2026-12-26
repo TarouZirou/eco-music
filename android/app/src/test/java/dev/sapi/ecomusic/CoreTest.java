@@ -14,7 +14,10 @@ public class CoreTest {
     }
     @Test public void validatesTrack() {
         assertEquals("https://www.youtube.com/watch?v=abcdefghijk", Urls.track("https://music.youtube.com/watch?v=abcdefghijk"));
+        assertEquals("abcdefghijk", Urls.videoId("https://music.youtube.com/watch?v=abcdefghijk"));
+        assertEquals("https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg", Urls.thumbnail("abcdefghijk"));
         assertThrows(IllegalArgumentException.class, () -> Urls.track("https://youtube.com/watch?v=invalid"));
+        assertThrows(IllegalArgumentException.class, () -> Urls.thumbnail("../bad"));
     }
     @Test public void shuffleVisitsEveryEntryOnce() {
         List<Integer> source = new ArrayList<>(); for(int i=0;i<2000;i++) source.add(i);

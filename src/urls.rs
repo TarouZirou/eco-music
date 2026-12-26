@@ -1,4 +1,4 @@
-//! 再生リストURLの正規化と検証。`core.py` の `playlist_url` 相当。
+//! 再生リストURL・動画IDの正規化と検証。`core.py` の `playlist_url` 相当。
 
 use std::fmt;
 
@@ -63,6 +63,48 @@ fn is_playlist_id(id: &str) -> bool {
 		&& id
 			.chars()
 			.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// 11文字のYouTube動画IDか検証する。
+pub fn is_track_id(id: &str) -> bool {
+	id.len() == 11
+		&& id
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 11文字のYouTube動画IDを固定長バイト配列へ変換する。
+pub fn parse_track_id(id: &str) -> Option<[u8; 11]> {
+	if !is_track_id(id) {
+		return None;
+	}
+	let mut buf = [0u8; 11];
+	buf.copy_from_slice(id.as_bytes());
+	Some(buf)
+}
+
+/// 動画URLから11文字のYouTube動画IDを取り出す（mpvの`path`プロパティ解析用）。
+pub fn video_id_from_url(value: &str) -> Option<[u8; 11]> {
+	let parsed = url::Url::parse(value.trim()).ok()?;
+	if parsed.scheme() != "https" || !parsed.host_str().is_some_and(|h| HOSTS.contains(&h)) {
+		return None;
+	}
+	for pair in parsed.query().unwrap_or_default().split('&') {
+		let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+		if percent_decode(key) == "v" {
+			let decoded = percent_decode(val);
+			return parse_track_id(&decoded);
+		}
+	}
+	None
+}
+
+/// 動画IDからYouTubeの軽量サムネイルURL（320x180 JPEG）を組み立てる。
+pub fn thumbnail_url(id: &str) -> Option<String> {
+	if !is_track_id(id) {
+		return None;
+	}
+	Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
 }
 
 /// 入力を検証し、正規形 `https://www.youtube.com/playlist?list=<ID>` を返す。
@@ -137,5 +179,18 @@ mod tests {
 		] {
 			assert!(playlist_url(url).is_err(), "should reject: {url}");
 		}
+	}
+
+	#[test]
+	fn extract_video_id_and_thumbnail_url() {
+		let id = video_id_from_url("https://www.youtube.com/watch?v=abcdefghijk").unwrap();
+		assert_eq!(&id, b"abcdefghijk");
+		assert_eq!(
+			thumbnail_url("abcdefghijk").as_deref(),
+			Some("https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg")
+		);
+		assert!(video_id_from_url("https://evil.example/watch?v=abcdefghijk").is_none());
+		assert!(video_id_from_url("https://www.youtube.com/watch?v=short").is_none());
+		assert!(thumbnail_url("../etc/pass").is_none());
 	}
 }

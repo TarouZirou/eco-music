@@ -2,6 +2,39 @@
 
 この成果物は試作版です。実機再生確認済みの製品版ではありません。
 
+## 徹底省メモリ最適化とサムネイル表示対応の実測記録
+
+### Linux（Arch Linux / Wayland・実測比較）
+
+| 指標 | 最適化前 (`eframe wgpu` + 常駐`mpv`) | 中間比較 (`eframe glow` + 常駐`mpv`) | 最適化後 (CPUソフトウェア描画 + 遅延`mpv` + `mmap`フォント) | 削減率（対ベースライン） |
+|---|---:|---:|---:|---:|
+| リリースバイナリサイズ | 20.0 MiB | 10.23 MiB | **5.67 MiB** | **-71.6%** |
+| UIプロセス RSS（待機時） | 279.5 MiB | 262.8 MiB | **59.3 MiB**（うち30.3 MiBは最小化時解放のWayland SHM） | **-78.8%** |
+| UIプロセス PSS（待機時） | 153.3 MiB | 170.3 MiB | **22.6 MiB** | **-85.2%** |
+| UIプロセス Private_Dirty | 85.1 MiB | 119.7 MiB | **6.48 MiB** | **-92.4%** |
+| UIプロセス Anonymous（heap+anon） | 83.5 MiB | 109.5 MiB | **1.97 MiB** | **-97.6%** |
+| 待機時合計 RSS（UI + mpv） | 344.4 MiB | 324.2 MiB | **59.3 MiB**（mpv未起動のため0 MiB） | **-82.8%** |
+| 待機時合計 PSS（UI + mpv） | 191.1 MiB | 200.0 MiB | **22.6 MiB** | **-88.2%** |
+| 待機時合計 Private_Dirty | 107.8 MiB | 140.5 MiB | **6.48 MiB** | **-94.0%** |
+| 待機時スレッド数（合計） | 27 | 23 | **3** | **-88.9%** |
+| 待機時 CPU使用率 | 28.0% | 0.0% | **0.0%** | **-100%** |
+| 再生中 `mpv` RSS / PSS / PrivD（128kbps Opus） | 83.9 / 50.2 / 27.6 MiB（15スレッド） | — | **69.7 / 41.8 / 20.1 MiB（7スレッド）** | **RSS -16.9% / PrivD -27.2%** |
+
+主な最適化項目:
+- **GPUドライバ完全排除**: `eframe` (`wgpu`/`glow`) を廃止し、`egui` + `egui-winit` + `winit` + `softbuffer` + Pure-Rust CPUソフトウェアラスタライザ（`src/sw_render.rs`）へ移行。Nvidia/Mesa/Gallium/LLVM/Vulkan/EGL共有ライブラリ（約150〜200 MiB）の読み込みをゼロ化。最小化（`Occluded`）時はWayland/X11 SHMフレームバッファも即時解放。
+- **フォントの `mmap` + `MADV_RANDOM` 化と内蔵フォント除外**: 約19 MiBの`NotoSansCJK-Regular.ttc`をヒープ複製（`std::fs::read`）から読み取り専用共有`mmap`へ変更（Private_Dirty 0 KiB）。`epaint_default_fonts`を無効化し、システム英数フォント優先＋CJKフォールバック構成に変更。フォントアトラス初期幅も最小1024pxに制限。
+- **イベント駆動再描画とIPC最適化**: 300ms常時タイマー再描画と`mpv`ライターの50msポーリングを廃止。`time-pos`通知を整数秒単位（最大1Hz）へ間引き、アイドル時CPU 0.0%を達成。
+- **`mpv`の遅延起動・停止時終了・未使用スクリプト無効化**: 待機・停止中は`mpv`を起動せず0 MiB。再生時のみ音声専用フラグ（OSC/OSD/stats/console/select/positioning/commands/context-menu/映像/字幕/入力系無効、Opus優先、先読み上限4MiB/後方256KiB）で起動し、停止時に終了＋`malloc_trim(0)`を実行。
+- **ストリーミング抽出とコンパクトなデータ構造**: `yt-dlp --lazy-playlist --print` による1行ずつのストリーミング解析で巨大リスト取得時のピークメモリをO(1)化。`Track`は11バイト固定長ID＋`Box<str>`で保持し、シャッフルもインデックス列のみで行う。
+- **再生中動画のサムネイル同時表示（Linux / Android）**:
+  - Linux: `mpv`の`path`変化に連動し、単発`curl`（HTTPS限定・リダイレクト禁止・512KiB上限・ディスク非保存）＋`zune-jpeg`で最大160×90 RGBA（約57KiB）へ縮小表示。再生中の1枚のみ保持し停止時に即解放。
+  - Android: 共有`OkHttpClient`（`ConnectionPool(2, 60s)`）＋`Bitmap.Config.RGB_565`（約115KiB）で再生中サムネイルを表示し、`MediaMetadata`の`artworkUri`も設定。停止・`onStop`時に即解放。`DefaultTrackSelector`で映像・字幕トラックを無効化し、32KiBセグメントの`DefaultAllocator`＋目標バッファ4MiBへ最適化。
+- **検証**:
+  - `cargo clippy --all-targets --offline -- -D warnings`: 通過（警告0）。
+  - `cargo test --release --locked --offline`: 40件通過（サムネイル表示あり最小画面・5000曲・拡大文字UI、CPUラスタライザ、JPEGデコード/縮小、ストリーミング抽出、IPC間引き、プロセス終了検証を含む）。
+  - 実ネットワークでの`curl`によるYouTubeサムネイル取得（`i.ytimg.com` `mqdefault.jpg`）および`yt-dlp --flat-playlist --lazy-playlist --print`出力形式を確認済み。
+  - Android純Javaコア（`Urls.java` / `QueueOrder.java`）の`javac`コンパイルを確認済み（本環境にAndroid SDK未導入のためAPKビルドは未実施）。
+
 ## 0.2.1の変更と検証
 
 - Linuxの操作ボタンを画面下部に固定し、長い曲名で一覧の行高が崩れる問題を修正。

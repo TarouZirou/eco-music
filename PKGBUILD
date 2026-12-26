@@ -4,14 +4,15 @@
 pkgname=eco-music
 pkgver=0.2.1
 pkgrel=1
-pkgdesc='YouTube Musicの公開・限定公開再生リストを聴く、音声専用の軽量プレーヤー（Rust / egui UI + mpv IPC）'
+pkgdesc='YouTube Musicの公開・限定公開再生リストを聴く、省メモリ・サムネイル対応プレーヤー（Rust / egui CPU描画 + mpv IPC）'
 arch=('x86_64' 'aarch64')
 url='https://github.com/TarouZirou/eco-music'
 license=('GPL-3.0-or-later')
 depends=(
   'mpv'
   'yt-dlp'
-  'noto-fonts-cjk'   # 日本語UI表示用のフォールバックフォント
+  'curl'             # 再生中動画のサムネイル取得用（本体にTLS/HTTPを常駐させないため）
+  'noto-fonts-cjk'   # 日本語UI表示用フォント（mmap読み込み）
   'hicolor-icon-theme'
 )
 makedepends=('cargo')

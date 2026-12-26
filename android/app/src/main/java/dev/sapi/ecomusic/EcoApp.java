@@ -3,6 +3,7 @@ package dev.sapi.ecomusic;
 import android.app.Application;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import okhttp3.ConnectionPool;
 import okhttp3.OkHttpClient;
 import okhttp3.RequestBody;
 import org.schabi.newpipe.extractor.NewPipe;
@@ -11,12 +12,31 @@ import org.schabi.newpipe.extractor.downloader.Request;
 import org.schabi.newpipe.extractor.downloader.Response;
 
 public final class EcoApp extends Application {
+    private static volatile OkHttpClient sharedClient;
+
+    public static OkHttpClient httpClient() {
+        OkHttpClient client = sharedClient;
+        if (client == null) {
+            synchronized (EcoApp.class) {
+                client = sharedClient;
+                if (client == null) {
+                    client = new OkHttpClient.Builder()
+                        .connectionPool(new ConnectionPool(2, 60, TimeUnit.SECONDS))
+                        .connectTimeout(15, TimeUnit.SECONDS)
+                        .readTimeout(20, TimeUnit.SECONDS)
+                        .callTimeout(40, TimeUnit.SECONDS)
+                        .build();
+                    sharedClient = client;
+                }
+            }
+        }
+        return client;
+    }
+
     @Override public void onCreate() {
         super.onCreate();
+        final OkHttpClient client = httpClient();
         NewPipe.init(new Downloader() {
-            private final OkHttpClient client = new OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
-                .callTimeout(40, TimeUnit.SECONDS).build();
             @Override public Response execute(Request r) throws IOException {
                 okhttp3.Request.Builder b = new okhttp3.Request.Builder().url(r.url())
                     .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");

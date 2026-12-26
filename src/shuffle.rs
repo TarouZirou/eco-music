@@ -21,6 +21,28 @@ pub fn promote_to_front<T: PartialEq>(tracks: &mut Vec<T>, chosen: &T) {
 	}
 }
 
+/// 要素本体を複製せず、インデックス列だけで再生順（置換順列）を組み立てる。
+/// `selected` が指定されていれば、そのインデックスを先頭へ移動する。
+pub fn ordered_indices(
+	len: usize,
+	shuffle: bool,
+	selected: Option<usize>,
+	rng: &mut impl Rng,
+) -> Vec<usize> {
+	let mut indices: Vec<usize> = (0..len).collect();
+	if shuffle {
+		use rand::seq::SliceRandom;
+		indices.shuffle(rng);
+	}
+	if let Some(sel) = selected.filter(|&i| i < len)
+		&& let Some(pos) = indices.iter().position(|&i| i == sel)
+	{
+		indices.remove(pos);
+		indices.insert(0, sel);
+	}
+	indices
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -63,5 +85,15 @@ mod tests {
 		let mut want = source.clone();
 		want.sort();
 		assert_eq!(sorted, want);
+	}
+
+	#[test]
+	fn ordered_indices_is_permutation_with_selected_front() {
+		let out = ordered_indices(100, true, Some(42), &mut StdRng::seed_from_u64(9));
+		assert_eq!(out.len(), 100);
+		assert_eq!(out[0], 42);
+		let mut sorted = out;
+		sorted.sort();
+		assert_eq!(sorted, (0..100).collect::<Vec<usize>>());
 	}
 }

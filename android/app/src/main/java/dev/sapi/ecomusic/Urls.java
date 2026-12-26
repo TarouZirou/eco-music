@@ -31,9 +31,16 @@ public final class Urls {
         if (id.startsWith("RD") || id.startsWith("UL")) throw new IllegalArgumentException("ラジオではなく固定の再生リストを選んでください");
         return "https://www.youtube.com/playlist?list=" + id;
     }
-    public static String track(String value) {
+    public static String videoId(String value) {
         String id = id(value, "v");
         if (id.length() != 11) throw new IllegalArgumentException("不正な動画ID");
-        return "https://www.youtube.com/watch?v=" + id;
+        return id;
+    }
+    public static String track(String value) {
+        return "https://www.youtube.com/watch?v=" + videoId(value);
+    }
+    public static String thumbnail(String videoId) {
+        if (videoId == null || !videoId.matches("[A-Za-z0-9_-]{11}")) throw new IllegalArgumentException("不正な動画ID");
+        return "https://i.ytimg.com/vi/" + videoId + "/mqdefault.jpg";
     }
 }

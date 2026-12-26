@@ -1,24 +1,25 @@
 # Eco Music 0.2.1
 
-YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の実装です。
-ブラウザエンジン・動画表示・サムネイルを使わず、音声再生を主眼に設計しています。
-LinuxアプリはRust（egui UI + mpv IPC）で実装されています。
+YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の省メモリプレーヤーです。
+ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中の動画サムネイルのみを1枚ずつ軽量表示します。
+LinuxアプリはRust（egui + Pure-Rust CPUソフトウェア描画 + mpv IPC）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバを一切ロードしません。
 Googleの公式クライアントではありません。
 
 ## 機能と範囲
 
 | 項目 | Linux | Android |
 |---|---|---|
-| 実装 | Rust（egui / mpv IPC） | Java / Android標準View |
-| 再生エンジン | mpv | Media3 ExoPlayer |
-| YouTube抽出 | 外部yt-dlp | NewPipeExtractor |
+| 実装 | Rust（egui + CPUソフトウェア描画 / mpv IPC） | Java / Android標準View |
+| 再生エンジン | mpv（再生時のみ遅延起動・停止時終了） | Media3 ExoPlayer（映像・字幕トラック無効） |
+| YouTube抽出 | 外部yt-dlp（`--lazy-playlist` ストリーミング取得） | NewPipeExtractor |
+| サムネイル表示 | 再生中の1曲のみ（`curl` + `zune-jpeg`、最大160×90・約57KiB、停止時に即解放） | 再生中の1曲のみ（OkHttp共有 + `RGB_565`・約115KiB、停止・非表示時に解放） |
 | 再生リスト | URL取得・登録・選択・削除、最大200件 | 同左、共有メニューからURL受付 |
-| 曲数 | 無制限（リスト全件を取得） | 無制限（全ページを取得） |
-| シャッフル | 開始時に全エントリーを置換順列へ | 同左 |
+| 曲数 | 無制限（リスト全件をストリーミング取得） | 無制限（全ページを取得） |
+| シャッフル | 開始時にインデックス順列で非破壊シャッフル | 同左 |
 | 全曲リピート | 任意 | 任意 |
-| バックグラウンド | ウィンドウ最小化中も再生 | MediaSessionService / メディア通知 |
+| バックグラウンド | ウィンドウ最小化中も再生（最小化中はフレームバッファ解放） | MediaSessionService / メディア通知 |
 | 外部操作 | アプリ内ボタン | 通知・対応イヤホンのメディアボタン |
-| 音声の先読み | 最大90秒・圧縮データ上限8MiB、後方1MiB | 最大90秒・サンプルバッファ目標8MiB、後方0秒 |
+| 音声の先読み | 最大90秒・圧縮データ上限4MiB、後方256KiB（Opus優先） | 最大90秒・サンプルバッファ目標4MiB、後方0秒 |
 | 通信エラー | mpv/FFmpeg再接続、再生不可の曲は次へ | Media3内部リトライ＋URL再抽出を2/4/8秒後、以後停止 |
 | 次の曲 | mpvのprefetch-playlist | 次曲の音声URL先行解決、Media3の連続キュー |
 
@@ -36,7 +37,7 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 依存パッケージを導入します。
 
 ```sh
-sudo pacman -Syu --needed mpv yt-dlp noto-fonts-cjk
+sudo pacman -Syu --needed mpv yt-dlp curl noto-fonts-cjk
 ```
 
 ソースから実行する場合（Rust 1.85以上）:
@@ -61,7 +62,7 @@ makepkg -si
 
 GitHubの[Releases](https://github.com/TarouZirou/eco-music/releases)から
 `eco-music-0.2.1-x86_64` を取得し、実行権限を付けて起動します。
-依存パッケージ（`mpv` `yt-dlp` `noto-fonts-cjk`）は別途導入してください。
+依存パッケージ（`mpv` `yt-dlp` `curl` `noto-fonts-cjk`）は別途導入してください。
 
 ```sh
 chmod +x eco-music-0.2.1-x86_64
@@ -83,8 +84,8 @@ chmod +x eco-music-0.2.1-x86_64
 4. シャッフル・全曲リピートを指定し「再生」。曲のダブルクリックでその曲を先頭にできます。
 5. 聴き続けるときは最小化します。ウィンドウを閉じると再生も終了します。
 
-他のLinuxでもRust、mpv、yt-dlp、CJKフォントがあればビルド・起動できます。
-Ubuntu/Debianでは`sudo apt install librust-cargo-dev mpv yt-dlp fonts-noto-cjk`相当が必要です。
+他のLinuxでもRust、mpv、yt-dlp、curl、CJKフォントがあればビルド・起動できます。
+Ubuntu/Debianでは`sudo apt install librust-cargo-dev mpv yt-dlp curl fonts-noto-cjk`相当が必要です。
 古いyt-dlpはYouTubeの変更に追従できないことがあります。
 
 yt-dlpのYouTube抽出には対応するEJSコンポーネント（Deno）が必要な場合があります。
@@ -97,7 +98,7 @@ PATH="$PWD/.venv/bin:$PATH" cargo run --release
 ```
 
 登録データは`${XDG_CONFIG_HOME:-~/.config}/eco-music/playlists.json`に保存します。
-URLとリスト名のみを永続化し、認証Cookie・音声ファイルは保存しません。
+URLとリスト名のみを永続化し、認証Cookie・音声ファイル・サムネイル画像はディスクへ保存しません。
 
 ## Android
 
@@ -141,15 +142,17 @@ YouTube側の変更で抽出できなくなった場合、NewPipeExtractorの修
 
 ## 「省メモリ」と「途切れない」の厳密な範囲
 
-8MiBはアプリ全体のRSS/PSS上限ではありません。
+4MiBはアプリ全体のRSS/PSS上限ではありません。
 音声デコーダ、抽出ライブラリ、ネットワーク処理、UI、VMなどのメモリは別に必要です。
-Androidの8MiBはLoadControlの割り当て目標であり、厳密なプロセスメモリ上限でもありません。
-再生リスト取得時は、一時的に追加メモリとCPUを使用します。
-曲数上限を撤廃したため、巨大な再生リストを取得した場合はその分メモリと時間を消費します。
-実機のRSS/PSS・電池消費量を測定していない状態で、具体的な削減率は主張しません。
+Androidの4MiBはLoadControlの割り当て目標であり、厳密なプロセスメモリ上限でもありません。
+再生リスト取得時は、一時的に追加メモリとCPUを使用します（Linux版は`--lazy-playlist`による1行ずつのストリーミング解析でピークメモリを抑えています）。
+曲数上限を撤廃したため、巨大な再生リストを取得した場合は曲数に応じたタイトル文字列のメモリを消費します。
+サムネイルは再生中の1曲分のみメモリ上に保持し（Linux: 最大160×90 RGBA 約57KiB、Android: `RGB_565` 約115KiB）、曲切替・停止・非表示時に解放します。
+
+Linux版（Arch Linux / Wayland環境・実測値）の最適化前後比較は `VALIDATION.md` を参照してください。
 
 128kbpsの圧縮音声を90秒先読みするデータ量は約1.44MBです。
-ただしストリームの可用性によって128kbps超の音源にフォールバックします。
+4MiBの上限で128kbps音声なら4分以上、256kbpsフォールバック時でも2分以上を先読みできます。
 先読みは回線変動への耐性を高めますが、長時間のオフライン・OSによる終了・
 YouTubeによるアクセス拒否を解消するものではありません。
 曲間の完全なギャップレス再生も保証していません。

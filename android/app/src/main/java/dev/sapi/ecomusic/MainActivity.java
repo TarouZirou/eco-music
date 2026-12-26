@@ -6,8 +6,12 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.*;
@@ -18,19 +22,27 @@ import androidx.media3.common.Player;
 import androidx.media3.session.MediaController;
 import androidx.media3.session.SessionToken;
 import com.google.common.util.concurrent.ListenableFuture;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import okhttp3.Request;
+import okhttp3.Response;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
+    private static final int MAX_THUMB_BYTES = 512 * 1024;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbWorker = Executors.newSingleThreadExecutor();
     private ListenableFuture<MediaController> future;
     private MediaController controller;
     private EditText url;
     private TextView status, now;
+    private ImageView thumbnailView;
     private Spinner savedView;
     private CheckBox shuffle, repeat;
     private Button loadButton, playButton;
@@ -39,6 +51,9 @@ public final class MainActivity extends Activity {
     private JSONArray bookmarks;
     private SharedPreferences prefs;
     private String loadedUrl = "", loadedTitle = "";
+    private String currentThumbId = null;
+    private Future<?> thumbTask = null;
+    private int thumbGeneration = 0;
     private boolean busy = false;
     private final Player.Listener listener = new Player.Listener() {
         @Override public void onEvents(Player p, Player.Events events) { renderPlayer(); }
@@ -59,7 +74,7 @@ public final class MainActivity extends Activity {
             return insets;
         });
         TextView heading = text("Eco Music", 28); root.addView(heading);
-        root.addView(text("音声のみ · 公開 / 限定公開リスト", 13));
+        root.addView(text("音声再生＋サムネイル · 公開 / 限定公開リスト", 13));
         savedView = new Spinner(this); root.addView(savedView); refreshBookmarks();
         savedView.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             public void onNothingSelected(AdapterView<?> p) { }
@@ -91,9 +106,25 @@ public final class MainActivity extends Activity {
         LinearLayout transport = row(root);
         button(transport, "前へ", () -> { if (controller != null) controller.seekToPreviousMediaItem(); });
         button(transport, "次へ", () -> { if (controller != null) controller.seekToNextMediaItem(); });
-        button(transport, "停止", () -> { if (controller != null) { controller.pause(); controller.stop(); controller.clearMediaItems(); } });
-        now = text("未再生", 16); now.setMaxLines(2); root.addView(now);
-        status = text("URLを入力して「取得」を押してください", 12); status.setMaxLines(3); root.addView(status);
+        button(transport, "停止", () -> { if (controller != null) { controller.pause(); controller.stop(); controller.clearMediaItems(); clearThumbnail(); } });
+
+        LinearLayout nowPlayingRow = new LinearLayout(this);
+        nowPlayingRow.setOrientation(LinearLayout.HORIZONTAL);
+        nowPlayingRow.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(nowPlayingRow);
+        thumbnailView = new ImageView(this);
+        thumbnailView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumbnailView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams thumbParams = new LinearLayout.LayoutParams(dp(96), dp(54));
+        thumbParams.setMargins(0, dp(4), dp(10), dp(4));
+        nowPlayingRow.addView(thumbnailView, thumbParams);
+
+        LinearLayout infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+        nowPlayingRow.addView(infoCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        now = text("未再生", 16); now.setMaxLines(2); infoCol.addView(now);
+        status = text("URLを入力して「取得」を押してください", 12); status.setMaxLines(3); infoCol.addView(status);
+
         acceptShare(getIntent());
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -118,9 +149,16 @@ public final class MainActivity extends Activity {
         if (controller != null) controller.removeListener(listener);
         if (future != null) MediaController.releaseFuture(future);
         future = null; controller = null; playButton.setEnabled(false);
+        // 画面非表示中はサムネイルBitmapを解放しバックグラウンド時のRAMを最小化する
+        clearThumbnail();
         super.onStop();
     }
-    @Override protected void onDestroy() { worker.shutdownNow(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        clearThumbnail();
+        worker.shutdownNow();
+        thumbWorker.shutdownNow();
+        super.onDestroy();
+    }
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); acceptShare(intent); }
     private void acceptShare(Intent i) {
         if (!Intent.ACTION_SEND.equals(i.getAction())) return;
@@ -157,8 +195,12 @@ public final class MainActivity extends Activity {
     private void play(int selected) {
         if (controller == null || tracks.isEmpty()) return;
         List<MediaItem> queue = new ArrayList<>();
-        for (Extractor.Track t : tracks) queue.add(new MediaItem.Builder().setMediaId(t.url).setUri(t.url)
-            .setMediaMetadata(new MediaMetadata.Builder().setTitle(t.title).setArtist(loadedTitle).build()).build());
+        for (Extractor.Track t : tracks) {
+            MediaMetadata.Builder meta = new MediaMetadata.Builder().setTitle(t.title).setArtist(loadedTitle);
+            try { meta.setArtworkUri(Uri.parse(Urls.thumbnail(Urls.videoId(t.url)))); } catch (Exception ignored) { }
+            queue.add(new MediaItem.Builder().setMediaId(t.url).setUri(t.url)
+                .setMediaMetadata(meta.build()).build());
+        }
         int start = selected >= 0 ? selected : 0;
         controller.setShuffleModeEnabled(false);
         controller.setRepeatMode(repeat.isChecked() ? Player.REPEAT_MODE_ALL : Player.REPEAT_MODE_OFF);
@@ -175,11 +217,72 @@ public final class MainActivity extends Activity {
         if (controller == null) return;
         CharSequence title=controller.getMediaMetadata().title;
         now.setText(title == null ? "未再生" : title);
+        MediaItem current = controller.getCurrentMediaItem();
+        if (current != null && controller.getMediaItemCount() > 0) {
+            try { requestThumbnail(Urls.videoId(current.mediaId)); } catch (Exception ignored) { clearThumbnail(); }
+        } else {
+            clearThumbnail();
+        }
         if (controller.getPlayerError() != null) {
             status.setText(controller.getPlayWhenReady() ? "再接続を試行中…" : "再接続に失敗して停止しました。次の曲か再開を選んでください。");
-        } else if (controller.isPlaying()) status.setText("再生中 · 音声バッファ目標8MiB / 最大90秒");
+        } else if (controller.isPlaying()) status.setText("再生中 · 音声バッファ目標4MiB / 最大90秒");
         else if (controller.getPlaybackState() == Player.STATE_BUFFERING) status.setText("バッファ補充中…");
         else if (controller.getMediaItemCount() > 0) status.setText("一時停止 / 待機中");
+    }
+    private void clearThumbnail() {
+        thumbGeneration++;
+        currentThumbId = null;
+        if (thumbTask != null) { thumbTask.cancel(true); thumbTask = null; }
+        if (thumbnailView != null) {
+            thumbnailView.setImageDrawable(null);
+            thumbnailView.setVisibility(View.GONE);
+        }
+    }
+    private void requestThumbnail(final String videoId) {
+        if (videoId.equals(currentThumbId)) return;
+        if (thumbTask != null) thumbTask.cancel(true);
+        currentThumbId = videoId;
+        final int token = ++thumbGeneration;
+        final String thumbUrl = Urls.thumbnail(videoId);
+        thumbTask = thumbWorker.submit(() -> {
+            Bitmap decoded = fetchThumbnailBitmap(thumbUrl);
+            runOnUiThread(() -> {
+                if (isDestroyed() || token != thumbGeneration || !videoId.equals(currentThumbId)) {
+                    if (decoded != null) decoded.recycle();
+                    return;
+                }
+                if (decoded != null) {
+                    thumbnailView.setImageBitmap(decoded);
+                    thumbnailView.setVisibility(View.VISIBLE);
+                } else {
+                    thumbnailView.setImageDrawable(null);
+                    thumbnailView.setVisibility(View.GONE);
+                }
+            });
+        });
+    }
+    private static Bitmap fetchThumbnailBitmap(String thumbUrl) {
+        Request req = new Request.Builder().url(thumbUrl).build();
+        try (Response res = EcoApp.httpClient().newCall(req).execute()) {
+            if (!res.isSuccessful() || res.body() == null) return null;
+            try (InputStream in = res.body().byteStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream(16 * 1024);
+                byte[] buf = new byte[4096];
+                int total = 0, n;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_THUMB_BYTES) return null;
+                    out.write(buf, 0, n);
+                }
+                byte[] bytes = out.toByteArray();
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                // RGB_565はARGB_8888の半分のメモリ（320x180で約115KiB）
+                opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
     }
     private void refreshBookmarks() {
         List<String> names=new ArrayList<>(); names.add("登録済みリストを選択");

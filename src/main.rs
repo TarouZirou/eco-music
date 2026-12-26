@@ -1,56 +1,377 @@
-//! Eco Music / Linux: egui によるUI、単一の音声専用mpvプロセスを制御する。
-//! `linux.py` の `App` 相当。
+//! Eco Music / Linux: egui + Pure-Rust CPU描画（winit + softbuffer）による超省メモリUI、
+//! 音声専用mpvプロセスをオンデマンド制御し、再生中動画のサムネイルも同時表示する。
+
+mod sw_render;
 
 use eco_music::EcoEvent;
 use eco_music::bookmarks::{self, Bookmark};
 use eco_music::extract::{self, Track};
 use eco_music::player::{self, PlayerHandle};
 use eco_music::shuffle;
+use eco_music::thumbnail;
 use eco_music::urls;
 use rand::SeedableRng;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::num::NonZeroU32;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use sw_render::SwRenderer;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowAttributes, WindowId};
 
-fn main() -> eframe::Result<()> {
-	let options = eframe::NativeOptions {
-		viewport: egui::ViewportBuilder::default()
-			.with_title("Eco Music · 音声プレーヤー")
-			.with_inner_size([640.0, 610.0])
-			.with_min_inner_size([440.0, 470.0]),
-		..Default::default()
-	};
-	eframe::run_native(
-		"Eco Music",
-		options,
-		Box::new(|cc| {
-			install_fonts(&cc.egui_ctx);
-			Ok(Box::new(EcoMusic::new(cc.egui_ctx.clone())))
-		}),
-	)
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+	Wake,
 }
 
-/// CJKフォント（日本語表示用）をフォールバックとして登録する。
-fn install_fonts(ctx: &egui::Context) {
-	let Some(path) = find_cjk_font() else {
-		return;
-	};
-	let Ok(bytes) = std::fs::read(&path) else {
-		return;
-	};
-	let mut fonts = egui::FontDefinitions::default();
-	fonts
-		.font_data
-		.insert("eco-cjk".into(), egui::FontData::from_owned(bytes).into());
-	for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-		if let Some(list) = fonts.families.get_mut(&family) {
-			list.push("eco-cjk".into());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+	let proxy = event_loop.create_proxy();
+	let mut runner = Runner::new(proxy);
+	event_loop.run_app(&mut runner)?;
+	Ok(())
+}
+
+struct Runner {
+	proxy: EventLoopProxy<UserEvent>,
+	window: Option<Arc<Window>>,
+	sb_context: Option<softbuffer::Context<Arc<Window>>>,
+	sb_surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+	surface_size: (u32, u32),
+	egui_state: Option<egui_winit::State>,
+	renderer: SwRenderer,
+	app: Option<EcoMusic>,
+	occluded: bool,
+	needs_repaint: bool,
+	repaint_at: Option<Instant>,
+}
+
+impl Runner {
+	fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
+		Self {
+			proxy,
+			window: None,
+			sb_context: None,
+			sb_surface: None,
+			surface_size: (0, 0),
+			egui_state: None,
+			renderer: SwRenderer::new(),
+			app: None,
+			occluded: false,
+			needs_repaint: true,
+			repaint_at: None,
 		}
 	}
+
+	fn paint_frame(&mut self, event_loop: &ActiveEventLoop) {
+		if self.occluded {
+			self.needs_repaint = false;
+			return;
+		}
+		if self.sb_surface.is_none()
+			&& let (Some(window), Some(ctx)) = (self.window.as_ref(), self.sb_context.as_ref())
+		{
+			self.sb_surface = softbuffer::Surface::new(ctx, Arc::clone(window)).ok();
+			self.surface_size = (0, 0);
+		}
+		let (Some(window), Some(surface), Some(egui_state), Some(app)) = (
+			self.window.as_ref(),
+			self.sb_surface.as_mut(),
+			self.egui_state.as_mut(),
+			self.app.as_mut(),
+		) else {
+			return;
+		};
+
+		app.drain_events();
+		self.needs_repaint = false;
+		self.repaint_at = None;
+
+		let size = window.inner_size();
+		let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+			return;
+		};
+
+		let raw_input = egui_state.take_egui_input(window);
+		let mut full_output = app.ctx.clone().run_ui(raw_input, |ui| {
+			app.show_ui(ui);
+		});
+
+		egui_state.handle_platform_output_with_event_loop(
+			window,
+			event_loop,
+			full_output.platform_output,
+		);
+
+		self.renderer.update_textures(&mut full_output.textures_delta);
+
+		let ppp = full_output.pixels_per_point;
+		let primitives = app.ctx.tessellate(full_output.shapes, ppp);
+		let clear = app.ctx.global_style().visuals.panel_fill;
+
+		let resized_ok = if self.surface_size != (w.get(), h.get()) {
+			let ok = surface.resize(w, h).is_ok();
+			if ok {
+				self.surface_size = (w.get(), h.get());
+			}
+			ok
+		} else {
+			true
+		};
+		if resized_ok
+			&& let Ok(mut buffer) = surface.buffer_mut()
+		{
+			self.renderer.paint(
+				&mut buffer,
+				w.get() as usize,
+				h.get() as usize,
+				ppp,
+				clear,
+				&primitives,
+			);
+			let _ = buffer.present();
+		}
+
+		self.renderer.free_textures(&mut full_output.textures_delta);
+
+		if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
+			if vp.repaint_delay.is_zero() {
+				self.needs_repaint = true;
+			} else if vp.repaint_delay < Duration::from_secs(3600) {
+				self.repaint_at = Some(Instant::now() + vp.repaint_delay);
+			}
+		}
+	}
+
+	fn update_control_flow(&self, event_loop: &ActiveEventLoop) {
+		if self.needs_repaint && !self.occluded {
+			if let Some(window) = &self.window {
+				window.request_redraw();
+			}
+			event_loop.set_control_flow(ControlFlow::Wait);
+		} else if let Some(deadline) = self.repaint_at {
+			event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+		} else {
+			event_loop.set_control_flow(ControlFlow::Wait);
+		}
+	}
+}
+
+impl ApplicationHandler<UserEvent> for Runner {
+	fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+		if self.window.is_some() {
+			return;
+		}
+		let attrs = WindowAttributes::default()
+			.with_title("Eco Music · 音声プレーヤー")
+			.with_inner_size(LogicalSize::new(640.0_f64, 610.0_f64))
+			.with_min_inner_size(LogicalSize::new(440.0_f64, 470.0_f64));
+		let Ok(window) = event_loop.create_window(attrs) else {
+			event_loop.exit();
+			return;
+		};
+		let window = Arc::new(window);
+		let Ok(sb_context) = softbuffer::Context::new(Arc::clone(&window)) else {
+			event_loop.exit();
+			return;
+		};
+		let Ok(sb_surface) = softbuffer::Surface::new(&sb_context, Arc::clone(&window)) else {
+			event_loop.exit();
+			return;
+		};
+
+		let egui_ctx = egui::Context::default();
+		install_fonts(&egui_ctx);
+
+		// フォントアトラスの初期幅を最小(1024px)に制限し、RAM消費を抑える
+		let egui_state = egui_winit::State::new(
+			egui_ctx.clone(),
+			egui::ViewportId::ROOT,
+			event_loop,
+			Some(window.scale_factor() as f32),
+			window.theme(),
+			Some(1024),
+		);
+
+		let proxy = self.proxy.clone();
+		let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+			let _ = proxy.send_event(UserEvent::Wake);
+		});
+		let ctx_wake = wake.clone();
+		egui_ctx.set_request_repaint_callback(move |info| {
+			if info.delay.is_zero() {
+				ctx_wake();
+			}
+		});
+
+		let app = EcoMusic::new(egui_ctx, wake);
+
+		self.window = Some(window);
+		self.sb_context = Some(sb_context);
+		self.sb_surface = Some(sb_surface);
+		self.egui_state = Some(egui_state);
+		self.app = Some(app);
+		self.needs_repaint = true;
+		self.update_control_flow(event_loop);
+	}
+
+	fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: UserEvent) {
+		if let Some(app) = self.app.as_mut() {
+			app.drain_events();
+		}
+		self.needs_repaint = true;
+		self.update_control_flow(event_loop);
+	}
+
+	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+		if let Some(deadline) = self.repaint_at
+			&& Instant::now() >= deadline
+		{
+			self.repaint_at = None;
+			self.needs_repaint = true;
+		}
+		self.update_control_flow(event_loop);
+	}
+
+	fn window_event(
+		&mut self,
+		event_loop: &ActiveEventLoop,
+		_window_id: WindowId,
+		event: WindowEvent,
+	) {
+		match event {
+			WindowEvent::CloseRequested => {
+				if let Some(app) = self.app.as_mut()
+					&& !app.exiting
+				{
+					app.exiting = true;
+					app.shutdown();
+				}
+				event_loop.exit();
+				return;
+			}
+			WindowEvent::Occluded(occluded) => {
+				self.occluded = occluded;
+				if occluded {
+					// 最小化・非表示中はSHMフレームバッファを解放しバックグラウンド時のRAMを削減する
+					self.sb_surface = None;
+					self.surface_size = (0, 0);
+					eco_music::trim_heap();
+				} else {
+					self.needs_repaint = true;
+				}
+			}
+			WindowEvent::RedrawRequested => {
+				self.paint_frame(event_loop);
+			}
+			other => {
+				if let (Some(window), Some(egui_state)) =
+					(self.window.as_ref(), self.egui_state.as_mut())
+				{
+					let resp = egui_state.on_window_event(window, &other);
+					if resp.repaint || matches!(other, WindowEvent::Resized(_) | WindowEvent::Focused(_)) {
+						self.needs_repaint = true;
+					}
+				}
+			}
+		}
+		self.update_control_flow(event_loop);
+	}
+
+	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+		if let Some(app) = self.app.as_mut()
+			&& !app.exiting
+		{
+			app.exiting = true;
+			app.shutdown();
+		}
+	}
+}
+
+/// フォントファイルを read-only `mmap`（`MAP_SHARED`）し、Private_Dirty ヒープ複製をゼロにする。
+/// プロセス生存期間中ずっと有効な `&'static [u8]` を返す（実際に描画したグリフの4KBページのみ要求ページングされる）。
+fn mmap_font_file(path: &Path) -> Option<&'static [u8]> {
+	let file = std::fs::File::open(path).ok()?;
+	let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+	if len == 0 || len > 128 * 1024 * 1024 {
+		return None;
+	}
+	let ptr = unsafe {
+		libc::mmap(
+			std::ptr::null_mut(),
+			len,
+			libc::PROT_READ,
+			libc::MAP_SHARED,
+			file.as_raw_fd(),
+			0,
+		)
+	};
+	if ptr == libc::MAP_FAILED {
+		return None;
+	}
+	// 先読み(readahead)を抑止し、実際に参照されたグリフの4KBページのみ要求ページングさせる
+	unsafe {
+		libc::madvise(ptr, len, libc::MADV_RANDOM);
+	}
+	// Safety: 読み取り専用マッピングであり、プロセス終了まで munmap しない。
+	Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) })
+}
+
+/// システム標準フォント（英数優先＋CJKフォールバック）を `mmap` で登録する。
+/// 英数フォントを先頭に置くことで行高をコンパクトに保ちつつ、内蔵デフォルトフォントを省いて
+/// バイナリサイズとRAM消費の双方を削減する。
+fn install_fonts(ctx: &egui::Context) {
+	let mut fonts = egui::FontDefinitions::empty();
+	let mut order: Vec<String> = Vec::new();
+	if let Some(latin_path) = find_latin_font()
+		&& let Some(bytes) = mmap_font_file(&latin_path)
+	{
+		fonts
+			.font_data
+			.insert("eco-latin".into(), egui::FontData::from_static(bytes).into());
+		order.push("eco-latin".into());
+	}
+	if let Some(cjk_path) = find_cjk_font()
+		&& let Some(bytes) = mmap_font_file(&cjk_path)
+	{
+		fonts
+			.font_data
+			.insert("eco-cjk".into(), egui::FontData::from_static(bytes).into());
+		order.push("eco-cjk".into());
+	}
+	if order.is_empty() {
+		return;
+	}
+	fonts
+		.families
+		.insert(egui::FontFamily::Proportional, order.clone());
+	fonts.families.insert(egui::FontFamily::Monospace, order);
 	ctx.set_fonts(fonts);
+}
+
+fn find_latin_font() -> Option<PathBuf> {
+	const CANDIDATES: [&str; 6] = [
+		"/usr/share/fonts/TTF/DejaVuSans.ttf",
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		"/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+		"/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/noto/NotoSans-Regular.ttf",
+	];
+	for path in CANDIDATES {
+		if PathBuf::from(path).is_file() {
+			return Some(PathBuf::from(path));
+		}
+	}
+	None
 }
 
 /// よくある場所から日本語対応フォントを探す。なければフォント領域を走査する。
@@ -102,7 +423,9 @@ fn playlists_path() -> PathBuf {
 	let config = std::env::var_os("XDG_CONFIG_HOME")
 		.map(PathBuf::from)
 		.filter(|p| p.is_absolute())
-		.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+		.unwrap_or_else(|| {
+			PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+		});
 	config.join("eco-music/playlists.json")
 }
 
@@ -111,11 +434,16 @@ fn fmt_clock(seconds: f64) -> String {
 	format!("{}:{:02}", total / 60, total % 60)
 }
 
+const PLAYING_STATUS: &str = "再生中 · 先読み最大90秒 / 圧縮データ4MiB";
+
 struct EcoMusic {
 	ctx: egui::Context,
+	wake: Arc<dyn Fn() + Send + Sync>,
 	event_tx: mpsc::Sender<EcoEvent>,
 	events: Receiver<EcoEvent>,
 	player: Option<PlayerHandle>,
+	player_ready: bool,
+	pending_play: Option<bool>,
 	bookmarks: Vec<Bookmark>,
 	bookmark_sel: usize,
 	url: String,
@@ -134,24 +462,29 @@ struct EcoMusic {
 	status: String,
 	position: f64,
 	duration: f64,
+	thumbnail: Option<egui::TextureHandle>,
+	thumbnail_id: Option<[u8; 11]>,
+	thumb_generation: u64,
+	thumb_cancel: Arc<AtomicBool>,
+	thumb_thread: Option<std::thread::JoinHandle<()>>,
 	error_popup: Option<String>,
 	exiting: bool,
 }
 
 impl EcoMusic {
-	fn new(ctx: egui::Context) -> Self {
+	fn new(ctx: egui::Context, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
 		let (tx, events) = mpsc::channel();
-		let repaint: Arc<dyn Fn() + Send + Sync> = {
-			let ctx = ctx.clone();
-			Arc::new(move || ctx.request_repaint())
-		};
-		let player = player::start(tx.clone(), repaint.clone());
+		let tools_ok = player::has_required_tools();
 		let path = playlists_path();
 		Self {
 			ctx,
+			wake,
 			event_tx: tx,
 			events,
-			player,
+			// 遅延起動: 再生開始まで mpv を起動せず、待機時メモリを0MiBに抑える
+			player: None,
+			player_ready: false,
+			pending_play: None,
 			bookmarks: bookmarks::read(&path),
 			bookmark_sel: usize::MAX,
 			url: String::new(),
@@ -161,15 +494,24 @@ impl EcoMusic {
 			shuffle: true,
 			repeat: false,
 			busy: false,
-			ready: false,
+			ready: tools_ok,
 			generation: 0,
 			cancel: Arc::new(AtomicBool::new(false)),
 			extraction_thread: None,
 			selected: None,
 			now: "再生リストURLを入力してください".into(),
-			status: "起動中…".into(),
+			status: if tools_ok {
+				"準備完了".into()
+			} else {
+				"mpv と yt-dlp が必要です。READMEのインストール手順を参照してください。".into()
+			},
 			position: 0.0,
 			duration: 0.0,
+			thumbnail: None,
+			thumbnail_id: None,
+			thumb_generation: 0,
+			thumb_cancel: Arc::new(AtomicBool::new(false)),
+			thumb_thread: None,
 			error_popup: None,
 			exiting: false,
 		}
@@ -177,12 +519,65 @@ impl EcoMusic {
 
 	fn shutdown(&mut self) {
 		self.cancel.store(true, Ordering::SeqCst);
-		if let Some(player) = self.player.as_mut() {
-			player.close();
-		}
+		self.thumb_cancel.store(true, Ordering::SeqCst);
+		self.stop_player();
 		if let Some(thread) = self.extraction_thread.take() {
 			let _ = thread.join();
 		}
+		if let Some(thread) = self.thumb_thread.take() {
+			let _ = thread.join();
+		}
+	}
+
+	fn stop_player(&mut self) {
+		self.pending_play = None;
+		self.player_ready = false;
+		if let Some(mut player) = self.player.take() {
+			player.close();
+		}
+		self.clear_thumbnail();
+		self.position = 0.0;
+		self.duration = 0.0;
+		eco_music::trim_heap();
+	}
+
+	fn clear_thumbnail(&mut self) {
+		self.thumb_cancel.store(true, Ordering::Relaxed);
+		self.thumb_generation += 1;
+		self.thumbnail = None;
+		self.thumbnail_id = None;
+	}
+
+	fn request_thumbnail(&mut self, id: [u8; 11]) {
+		if self.thumbnail_id == Some(id) {
+			return;
+		}
+		self.thumb_cancel.store(true, Ordering::Relaxed);
+		self.thumb_generation += 1;
+		let token = self.thumb_generation;
+		self.thumbnail_id = Some(id);
+		// 前スレッドが終了済みなら回収する（UIスレッドをブロックしない）
+		if self
+			.thumb_thread
+			.as_ref()
+			.is_some_and(std::thread::JoinHandle::is_finished)
+			&& let Some(handle) = self.thumb_thread.take()
+		{
+			let _ = handle.join();
+		}
+		let cancel = Arc::new(AtomicBool::new(false));
+		self.thumb_cancel = cancel.clone();
+		let tx = self.event_tx.clone();
+		let wake = self.wake.clone();
+		let id_str = std::str::from_utf8(&id).unwrap_or("").to_owned();
+		self.thumb_thread = Some(std::thread::spawn(move || {
+			if let Ok(image) = thumbnail::fetch_thumbnail(&id_str, &cancel)
+				&& !cancel.load(Ordering::Relaxed)
+				&& tx.send(EcoEvent::Thumbnail { token, id, image }).is_ok()
+			{
+				wake();
+			}
+		}));
 	}
 
 	fn cmd(&self, args: &[Value]) {
@@ -211,7 +606,7 @@ impl EcoMusic {
 			let _ = thread.join();
 		}
 		self.cancel.store(false, Ordering::SeqCst);
-		let (tx, cancel, ctx) = (self.event_tx.clone(), self.cancel.clone(), self.ctx.clone());
+		let (tx, cancel, wake) = (self.event_tx.clone(), self.cancel.clone(), self.wake.clone());
 		self.extraction_thread = Some(std::thread::spawn(move || {
 			let result = extract::load_playlist(&url, &cancel);
 			let event = match result {
@@ -224,16 +619,38 @@ impl EcoMusic {
 				Err(e) => EcoEvent::LoadError(e.to_string()),
 			};
 			if tx.send(event).is_ok() {
-				ctx.request_repaint();
+				wake();
 			}
 		}));
 	}
 
 	fn play(&mut self, selected: bool) {
+		if !self.ready || self.tracks.is_empty() {
+			return;
+		}
+		if self.player.is_none() {
+			self.player_ready = false;
+			self.pending_play = Some(selected);
+			self.player = player::start(self.event_tx.clone(), self.wake.clone());
+			if self.player.is_some() {
+				self.status = "プレーヤーを起動中…".into();
+			} else {
+				self.pending_play = None;
+			}
+			return;
+		}
+		if !self.player_ready {
+			self.pending_play = Some(selected);
+			return;
+		}
+		self.start_queue(selected);
+	}
+
+	fn start_queue(&mut self, selected: bool) {
 		let Some(player) = self.player.as_ref() else {
 			return;
 		};
-		if !self.ready || self.tracks.is_empty() {
+		if self.tracks.is_empty() {
 			return;
 		}
 		let mut rng = rand::rngs::StdRng::seed_from_u64(
@@ -242,25 +659,28 @@ impl EcoMusic {
 				.map(|d| d.as_nanos() as u64)
 				.unwrap_or(0),
 		);
-		let mut order = shuffle::ordered(&self.tracks, self.shuffle, &mut rng);
 		let selected_index = match (selected, self.selected) {
 			(true, Some(i)) if i < self.tracks.len() => Some(i),
 			_ => None,
 		};
-		if let Some(index) = selected_index {
-			let chosen = self.tracks[index].clone();
-			shuffle::promote_to_front(&mut order, &chosen);
-		}
-		let queue = order
-			.iter()
-			.map(|t| t.url.as_str())
-			.collect::<Vec<_>>()
-			.join("\n")
-			+ "\n";
+		// 要素本体(タイトル文字列)をコピーせずインデックス配列のみでシャッフルする
+		let order = shuffle::ordered_indices(self.tracks.len(), self.shuffle, selected_index, &mut rng);
 		let queue_path = player.queue_path();
-		if let Err(e) = std::fs::write(&queue_path, queue) {
+		let write_res = std::fs::File::create(&queue_path).and_then(|file| {
+			let mut w = BufWriter::new(file);
+			for &idx in &order {
+				self.tracks[idx].write_url_line(&mut w)?;
+			}
+			w.flush()
+		});
+		if let Err(e) = write_res {
 			self.error_popup = Some(format!("再生キューを書き込めません: {e}"));
 			return;
+		}
+		if let Some(&first_idx) = order.first() {
+			let first_id = self.tracks[first_idx].id;
+			self.now = self.tracks[first_idx].title.as_ref().to_owned();
+			self.request_thumbnail(first_id);
 		}
 		let queue_path = queue_path.to_string_lossy().into_owned();
 		self.cmd(&[json!("loadlist"), Value::from(queue_path), json!("replace")]);
@@ -329,9 +749,17 @@ impl EcoMusic {
 		match event {
 			EcoEvent::Ready => {
 				self.ready = true;
-				self.status = "準備完了".into();
+				self.player_ready = true;
+				if let Some(selected) = self.pending_play.take() {
+					self.start_queue(selected);
+				} else {
+					self.status = "準備完了".into();
+				}
 			}
 			EcoEvent::PlayerError(msg) => {
+				self.player_ready = false;
+				self.pending_play = None;
+				self.player = None;
 				self.status = msg;
 			}
 			EcoEvent::LoadError(msg) => {
@@ -353,6 +781,19 @@ impl EcoMusic {
 				self.tracks = tracks;
 				self.selected = None;
 				self.status = format!("{title} · {}曲", self.tracks.len());
+				eco_music::trim_heap();
+			}
+			EcoEvent::Thumbnail { token, id, image } => {
+				if token != self.thumb_generation || self.thumbnail_id != Some(id) {
+					return;
+				}
+				let color_img =
+					egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
+				self.thumbnail = Some(self.ctx.load_texture(
+					"thumb",
+					color_img,
+					egui::TextureOptions::LINEAR,
+				));
 			}
 			EcoEvent::Mpv(value) => self.handle_mpv(value),
 		}
@@ -371,6 +812,13 @@ impl EcoMusic {
 					"media-title" => {
 						if let Some(title) = data.and_then(Value::as_str) {
 							self.now = title.to_owned();
+						}
+					}
+					"path" => {
+						if let Some(path) = data.and_then(Value::as_str)
+							&& let Some(id) = urls::video_id_from_url(path)
+						{
+							self.request_thumbnail(id);
 						}
 					}
 					"time-pos" => {
@@ -410,31 +858,7 @@ impl EcoMusic {
 			_ => {}
 		}
 	}
-}
 
-const PLAYING_STATUS: &str = "再生中 · 先読み最大90秒 / 圧縮データ8MiB";
-
-impl eframe::App for EcoMusic {
-	/// フレーム毎の状態更新（非表示中も呼ばれる）。UIの表示は行わない。
-	fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-		// ウィンドウ閉鎖を横取りしてプレーヤーを停止してから終了する
-		if ctx.input(|i| i.viewport().close_requested()) {
-			if !self.exiting {
-				self.exiting = true;
-				self.shutdown();
-			}
-			return;
-		}
-		self.drain_events();
-		ctx.request_repaint_after(Duration::from_millis(300));
-	}
-
-	fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-		self.show_ui(ui);
-	}
-}
-
-impl EcoMusic {
 	fn show_ui(&mut self, ui: &mut egui::Ui) {
 		if let Some(message) = self.error_popup.clone() {
 			egui::Window::new("エラー")
@@ -454,6 +878,7 @@ impl EcoMusic {
 
 		let mut play_clicked = false;
 		let mut play_selected = false;
+		let mut stop_clicked = false;
 
 		egui::Panel::bottom("playback").show(ui, |ui| {
 			ui.horizontal_wrapped(|ui| {
@@ -466,7 +891,8 @@ impl EcoMusic {
 				{
 					play_clicked = true;
 				}
-				ui.add_enabled_ui(self.ready, |ui| {
+				let active = self.ready && self.player.is_some();
+				ui.add_enabled_ui(active, |ui| {
 					if ui.button("前へ").clicked() {
 						self.cmd(&[json!("playlist-prev"), json!("weak")]);
 					}
@@ -477,22 +903,34 @@ impl EcoMusic {
 						self.cmd(&[json!("playlist-next"), json!("weak")]);
 					}
 					if ui.button("停止").clicked() {
-						self.cmd(&[json!("stop")]);
+						stop_clicked = true;
 					}
 				});
 			});
-			ui.add(egui::Label::new(&self.now).truncate());
-			ui.label(format!(
-				"{} / {}",
-				fmt_clock(self.position),
-				fmt_clock(self.duration)
-			));
-			ui.add(egui::Label::new(&self.status).truncate());
+			ui.add_space(4.0);
+			ui.horizontal(|ui| {
+				if let Some(tex) = &self.thumbnail {
+					ui.add(
+						egui::Image::new(tex)
+							.fit_to_exact_size(egui::vec2(96.0, 54.0))
+							.corner_radius(4.0),
+					);
+				}
+				ui.vertical(|ui| {
+					ui.add(egui::Label::new(&self.now).truncate());
+					ui.label(format!(
+						"{} / {}",
+						fmt_clock(self.position),
+						fmt_clock(self.duration)
+					));
+					ui.add(egui::Label::new(&self.status).truncate());
+				});
+			});
 		});
 
 		egui::CentralPanel::default().show(ui, |ui| {
 			ui.heading("Eco Music");
-			ui.label("音声のみ · 公開 / 限定公開の再生リスト");
+			ui.label("音声再生＋サムネイル · 公開 / 限定公開の再生リスト");
 			ui.add_space(10.0);
 
 			let selected_text = self
@@ -554,8 +992,9 @@ impl EcoMusic {
 				.show_rows(ui, row_height, self.tracks.len(), |ui, range| {
 					for i in range {
 						let is_selected = selected == Some(i);
-						let response =
-							ui.add(egui::Button::selectable(is_selected, &self.tracks[i].title).truncate());
+						let response = ui.add(
+							egui::Button::selectable(is_selected, &*self.tracks[i].title).truncate(),
+						);
 						if response.clicked() {
 							self.selected = Some(i);
 						}
@@ -567,6 +1006,10 @@ impl EcoMusic {
 				});
 		});
 
+		if stop_clicked {
+			self.stop_player();
+			self.status = "停止中".into();
+		}
 		if play_clicked {
 			self.play(false);
 		}
@@ -587,13 +1030,17 @@ mod tests {
 	use super::*;
 
 	fn fixture(ctx: egui::Context, track_count: usize) -> EcoMusic {
+		install_fonts(&ctx);
 		let (event_tx, events) = mpsc::channel();
 		let title = "A very long playlist and track title ".repeat(100);
 		EcoMusic {
 			ctx,
+			wake: Arc::new(|| {}),
 			event_tx,
 			events,
 			player: None,
+			player_ready: false,
+			pending_play: None,
 			bookmarks: vec![Bookmark {
 				title: title.clone(),
 				url: "https://www.youtube.com/playlist?list=PLfixture".into(),
@@ -601,9 +1048,9 @@ mod tests {
 			bookmark_sel: 0,
 			url: String::new(),
 			tracks: (0..track_count)
-				.map(|i| Track {
-					title: format!("Track {i}: {title}"),
-					url: format!("https://www.youtube.com/watch?v={i:011}"),
+				.map(|i| {
+					let id = format!("{i:011}");
+					Track::new(&id, format!("Track {i}: {title}")).unwrap()
 				})
 				.collect(),
 			loaded_url: String::new(),
@@ -620,6 +1067,11 @@ mod tests {
 			status: title,
 			position: 12.0,
 			duration: 345.0,
+			thumbnail: None,
+			thumbnail_id: None,
+			thumb_generation: 0,
+			thumb_cancel: Arc::new(AtomicBool::new(false)),
+			thumb_thread: None,
 			error_popup: None,
 			exiting: false,
 		}
@@ -639,63 +1091,78 @@ mod tests {
 	}
 
 	#[test]
-	fn transport_stays_visible_with_empty_and_large_playlists() {
+	fn transport_stays_visible_with_empty_and_large_playlists_and_thumbnail() {
 		for size in [egui::vec2(440.0, 470.0), egui::vec2(640.0, 610.0)] {
 			for count in [0, 5000] {
 				for ready in [false, true] {
 					for font_size in [13.0, 24.0] {
-						let ctx = egui::Context::default();
-						ctx.global_style_mut(|style| {
-							style.override_font_id = Some(egui::FontId::proportional(font_size));
-						});
-						let mut app = fixture(ctx, count);
-						app.ready = ready;
-						// Bottom panels use the previous frame's measured height.
-						render(&mut app, size, vec![]);
-						render(&mut app, size, vec![]);
-						for _ in 0..3 {
-							let output = render(&mut app, size, vec![]);
-							let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-							let mut rows = Vec::new();
-							for label in ["再生", "前へ", "再生 / 一時停止", "次へ", "停止"] {
-								let matches: Vec<_> = output
+						for with_thumb in [false, true] {
+							let ctx = egui::Context::default();
+							ctx.global_style_mut(|style| {
+								style.override_font_id = Some(egui::FontId::proportional(font_size));
+							});
+							let mut app = fixture(ctx, count);
+							app.ready = ready;
+							if with_thumb {
+								let img = egui::ColorImage::filled([160, 90], egui::Color32::DARK_BLUE);
+								app.thumbnail = Some(app.ctx.load_texture(
+									"thumb",
+									img,
+									egui::TextureOptions::LINEAR,
+								));
+							}
+							// Bottom panels use the previous frame's measured height.
+							render(&mut app, size, vec![]);
+							render(&mut app, size, vec![]);
+							for _ in 0..3 {
+								let output = render(&mut app, size, vec![]);
+								let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+								let mut rows = Vec::new();
+								for label in ["再生", "前へ", "再生 / 一時停止", "次へ", "停止"] {
+									let matches: Vec<_> = output
+										.shapes
+										.iter()
+										.filter_map(|shape| {
+											if let egui::epaint::Shape::Text(text) = &shape.shape {
+												(text.galley.text() == label)
+													.then_some((shape.clip_rect, text))
+											} else {
+												None
+											}
+										})
+										.collect();
+									assert_eq!(
+										matches.len(),
+										1,
+										"missing/duplicate {label}: {size:?}, {count}, {ready}, {font_size}, {with_thumb}"
+									);
+									let (clip, text) = matches[0];
+									let bounds = text.galley.rect.translate(text.pos.to_vec2());
+									assert!(
+										viewport.contains_rect(bounds) && clip.contains_rect(bounds),
+										"clipped {label}: {bounds:?}, clip {clip:?}, viewport {viewport:?}, {count}, {ready}, {font_size}, {with_thumb}"
+									);
+									rows.push(bounds.top());
+								}
+								if size.x == 440.0 && font_size == 24.0 {
+									assert!(
+										rows.iter().any(|y| *y > rows[0] + font_size),
+										"buttons did not wrap: {rows:?}"
+									);
+								}
+								let track_labels = output
 									.shapes
 									.iter()
-									.filter_map(|shape| {
-										if let egui::epaint::Shape::Text(text) = &shape.shape {
-											(text.galley.text() == label).then_some((shape.clip_rect, text))
-										} else {
-											None
-										}
+									.filter(|shape| {
+										matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().starts_with("Track "))
 									})
-									.collect();
-								assert_eq!(
-									matches.len(),
-									1,
-									"missing/duplicate {label}: {size:?}, {count}, {ready}, {font_size}"
-								);
-								let (clip, text) = matches[0];
-								let bounds = text.galley.rect.translate(text.pos.to_vec2());
-								assert!(
-									viewport.contains_rect(bounds) && clip.contains_rect(bounds),
-									"clipped {label}: {bounds:?}, clip {clip:?}, viewport {viewport:?}, {count}, {ready}, {font_size}"
-								);
-								rows.push(bounds.top());
-							}
-							if size.x == 440.0 && font_size == 24.0 {
-								assert!(
-									rows.iter().any(|y| *y > rows[0] + font_size),
-									"buttons did not wrap: {rows:?}"
-								);
-							}
-							let track_labels = output.shapes.iter().filter(|shape| {
-								matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().starts_with("Track "))
-							}).count();
-							if count > 0 {
-								assert!(
-									(1..50).contains(&track_labels),
-									"rows not virtualized: {track_labels}"
-								);
+									.count();
+								if count > 0 {
+									assert!(
+										(1..50).contains(&track_labels),
+										"rows not virtualized: {track_labels}"
+									);
+								}
 							}
 						}
 					}
@@ -746,6 +1213,37 @@ mod tests {
 			tracks: vec![],
 		});
 		assert_eq!(app.selected, None);
+	}
+
+	#[test]
+	fn thumbnail_event_replaces_and_stop_clears_texture() {
+		let mut app = fixture(egui::Context::default(), 1);
+		let id = *b"abcdefghijk";
+		app.thumbnail_id = Some(id);
+		app.thumb_generation = 3;
+		let img = thumbnail::DecodedImage {
+			width: 4,
+			height: 2,
+			rgba: vec![255; 4 * 2 * 4],
+		};
+		// 古いトークンは無視される
+		app.handle_event(EcoEvent::Thumbnail {
+			token: 2,
+			id,
+			image: img.clone(),
+		});
+		assert!(app.thumbnail.is_none());
+		// 現行トークンは適用される
+		app.handle_event(EcoEvent::Thumbnail {
+			token: 3,
+			id,
+			image: img,
+		});
+		assert!(app.thumbnail.is_some());
+		// 停止時にテクスチャが解放される
+		app.stop_player();
+		assert!(app.thumbnail.is_none());
+		assert!(app.thumbnail_id.is_none());
 	}
 
 	#[test]
