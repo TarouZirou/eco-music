@@ -193,6 +193,7 @@ impl ApplicationHandler<UserEvent> for Runner {
 
 		let egui_ctx = egui::Context::default();
 		self.fonts = FontStore::install(&egui_ctx);
+		ui::theme::apply_legacy_style(&egui_ctx);
 
 		// フォントアトラス初期幅を最小(1024px)へ制限し、Wayland時は論理1xのscaleを渡す
 		let native_ppp = match &display {

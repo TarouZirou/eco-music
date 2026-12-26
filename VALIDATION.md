@@ -23,9 +23,10 @@
 - **インプロセス WebM/Opus 再生エンジン（`src/audio/`）**: 常駐 `mpv` プロセス（約 70 MiB RSS）を廃止し、Pure-Rust EBML/WebM デマルチプレクサ（`src/audio/webm.rs`）＋`libopus.so.0` 動的ロード（`src/audio/opus.rs`、約 0.5 MiB RSS）＋ALSA/PulseAudio 動的出力（`src/audio/output.rs`、約 0.9 MiB RSS）＋HTTP/1.1 Range 512 KiB チャンク先行取得（`src/audio/stream.rs`、上限 1.5 MiB・取得後 `curl` 即終了で常駐 HTTP/TLS 0 B）を実装。次曲 URL 先行解決も搭載。`mpv` IPC（`src/player.rs`）は非 Opus 環境向けフォールバックとして維持。
 - **正確サイズ単一 Wayland `wl_shm` とフォント RSS 解放（`src/ui/display.rs`, `src/ui/fonts.rs`）**: `softbuffer` の 2 のべき乗切り上げ・ダブルバッファ・HiDPI 膨張（30.3 MiB）を排し、論理 1x・正確サイズ単一 `wl_shm`（6.6 MiB RSS / 3.3 MiB PSS、最小化時 0 B）へ移行。さらに各フレーム描画後に `mmap` 済みフォントへ `madvise(MADV_DONTNEED)` を実行し、`NotoSansCJK-Regular.ttc` の RSS を 18.8 MiB → **0 KiB** に削減。
 - **モジュール分割リファクタリング**: 肥大化していた `src/main.rs` を `src/audio/{mod,webm,opus,output,resolver,stream}.rs` と `src/ui/{mod,fonts,display,sw_render}.rs` へ責務分離し、`src/main.rs` を薄いイベントループエントリポイント（約 230 行）へ整理。
+- **ピクセルパーフェクト・レガシー Linux GUI（`src/ui/theme.rs`, `src/ui/mod.rs`）**: 角丸 0・影 0・アニメーション 0・フェザリング 0（`feathering = false`, `round_text_to_pixels = true`）を適用し、GTK1 / Motif / XMMS 風の 1px 整数座標 3D 凸凹ベベル、エッチング無効ボタン、濃紺ヘッダ＆選択バー、96×54 サムネイル凹枠＋LED セグメント進捗バー付き LCD 再生パネル、2 分割凹ステータスバーを実装。`SwRenderer` による実出力画像を目視検証済み。
 - **検証**:
-  - `cargo clippy --all-targets --offline -- -D warnings`: 通過（警告 0）。
-  - `cargo test --release --locked --offline`: **43 件通過**（WebM デマルチプレクサ、Opus 初期化、clen 解析、サムネイル縮小・デコード、CPU ラスタライザ、ヘッドレス UI、mpv IPC プロセス試験を含む）。
+  - `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
+  - `cargo test --release --locked --offline`: **44 件通過**（WebM デマルチプレクサ、Opus 初期化、clen 解析、サムネイル縮小・デコード、CPU ラスタライザ、レガシー GUI 実レンダリング、ヘッドレス UI、mpv IPC プロセス試験を含む）。
   - ご提示の再生リスト `https://www.youtube.com/playlist?list=PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu` で実再生・実サムネイル表示・定常メモリ/CPU を実測確認済み。
 
 ## 0.2.1の変更と検証

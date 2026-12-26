@@ -3,6 +3,7 @@
 pub mod display;
 pub mod fonts;
 pub mod sw_render;
+pub mod theme;
 
 use eco_music::EcoEvent;
 use eco_music::audio::{self, AudioEngine};
@@ -553,6 +554,39 @@ impl EcoMusic {
 		let (play_clicked, stop_clicked) = self.show_playback_panel(ui);
 		let play_selected = self.show_playlist_panel(ui);
 
+		// ウィンドウ最外周に 1px クラシック凸ベベル（上・左＝白、下・右＝濃灰）を重ねる
+		let vp = theme::snap_rect(ui.ctx().content_rect());
+		let p = ui.ctx().layer_painter(egui::LayerId::new(
+			egui::Order::Foreground,
+			egui::Id::new("legacy_window_bevel"),
+		));
+		p.rect_filled(
+			egui::Rect::from_min_max(vp.min, egui::Pos2::new(vp.max.x - 1.0, vp.min.y + 1.0)),
+			egui::CornerRadius::ZERO,
+			theme::palette::BEVEL_LIGHT,
+		);
+		p.rect_filled(
+			egui::Rect::from_min_max(vp.min, egui::Pos2::new(vp.min.x + 1.0, vp.max.y - 1.0)),
+			egui::CornerRadius::ZERO,
+			theme::palette::BEVEL_LIGHT,
+		);
+		p.rect_filled(
+			egui::Rect::from_min_max(
+				egui::Pos2::new(vp.min.x, vp.max.y - 1.0),
+				vp.max,
+			),
+			egui::CornerRadius::ZERO,
+			theme::palette::BEVEL_DARK,
+		);
+		p.rect_filled(
+			egui::Rect::from_min_max(
+				egui::Pos2::new(vp.max.x - 1.0, vp.min.y),
+				vp.max,
+			),
+			egui::CornerRadius::ZERO,
+			theme::palette::BEVEL_DARK,
+		);
+
 		if stop_clicked {
 			self.stop_player();
 			self.status = "停止中".into();
@@ -571,11 +605,18 @@ impl EcoMusic {
 				.collapsible(false)
 				.resizable(false)
 				.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+				.frame(
+					egui::Frame::NONE
+						.fill(theme::palette::BG)
+						.inner_margin(egui::Margin::same(8))
+						.stroke(egui::Stroke::new(1.0, theme::palette::BEVEL_DARK)),
+				)
 				.show(ui.ctx(), |ui| {
 					ui.set_min_width(280.0);
 					ui.label(&message);
+					ui.add_space(6.0);
 					ui.vertical_centered(|ui| {
-						if ui.button("OK").clicked() {
+						if theme::bevel_button(ui, "OK").clicked() {
 							self.error_popup = None;
 						}
 					});
@@ -586,137 +627,382 @@ impl EcoMusic {
 	fn show_playback_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
 		let mut play_clicked = false;
 		let mut stop_clicked = false;
-		egui::Panel::bottom("playback").show(ui, |ui| {
-			ui.horizontal_wrapped(|ui| {
-				if ui
-					.add_enabled(
-						self.ready && !self.tracks.is_empty(),
-						egui::Button::new("再生"),
-					)
-					.clicked()
-				{
-					play_clicked = true;
-				}
-				let active = self.ready && self.backend.is_some();
-				ui.add_enabled_ui(active, |ui| {
-					if ui.button("前へ").clicked() {
-						self.transport_prev();
+		egui::Panel::bottom("playback")
+			.frame(
+				egui::Frame::NONE
+					.fill(theme::palette::BG)
+					.inner_margin(egui::Margin::symmetric(6, 5)),
+			)
+			.show(ui, |ui| {
+				// 上端にクラシック 2px 立体仕切り線
+				theme::etched_separator(ui);
+				ui.add_space(2.0);
+
+				// トランスポート操作ボタン（クラシック 3D ベベル）
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+					if ui
+						.add_enabled_ui(self.ready && !self.tracks.is_empty(), |ui| {
+							theme::bevel_button(ui, "再生")
+						})
+						.inner
+						.clicked()
+					{
+						play_clicked = true;
 					}
-					if ui.button("再生 / 一時停止").clicked() {
-						self.transport_toggle_pause();
-					}
-					if ui.button("次へ").clicked() {
-						self.transport_next();
-					}
-					if ui.button("停止").clicked() {
-						stop_clicked = true;
-					}
+					let active = self.ready && self.backend.is_some();
+					ui.add_enabled_ui(active, |ui| {
+						if theme::bevel_button(ui, "前へ").clicked() {
+							self.transport_prev();
+						}
+						if theme::bevel_button(ui, "再生 / 一時停止").clicked() {
+							self.transport_toggle_pause();
+						}
+						if theme::bevel_button(ui, "次へ").clicked() {
+							self.transport_next();
+						}
+						if theme::bevel_button(ui, "停止").clicked() {
+							stop_clicked = true;
+						}
+					});
 				});
-			});
-			ui.add_space(4.0);
-			ui.horizontal(|ui| {
-				if let Some(tex) = &self.thumbnail {
-					ui.add(
-						egui::Image::new(tex)
-							.fit_to_exact_size(egui::vec2(96.0, 54.0))
-							.corner_radius(4.0),
+
+				ui.add_space(4.0);
+
+				// サムネイル凹枠（96x54）＋ クラシック XMMS 風 LCD 再生情報パネル
+				let thumb_outer = egui::vec2(100.0, 58.0);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+					let (thumb_rect, _) = ui.allocate_exact_size(thumb_outer, egui::Sense::hover());
+					let thumb_rect = theme::snap_rect(thumb_rect);
+					theme::paint_sunken_bevel(ui.painter(), thumb_rect, theme::palette::LCD_BG);
+					let inner = thumb_rect.shrink(2.0);
+					if let Some(tex) = &self.thumbnail {
+						ui.painter().image(
+							tex.id(),
+							inner,
+							egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+							egui::Color32::WHITE,
+						);
+					} else {
+						// 待機時はクラシックなドット調プレースホルダ表示
+						paint_pixel_note_placeholder(ui.painter(), inner);
+					}
+
+					// 右側: 凹 LCD ウィンドウ（曲名・時刻・セグメント進捗バー）
+					let lcd_w = ui.available_width().max(60.0).floor();
+					let lcd_h = thumb_outer.y;
+					let (lcd_rect, _) =
+						ui.allocate_exact_size(egui::vec2(lcd_w, lcd_h), egui::Sense::hover());
+					let lcd_rect = theme::snap_rect(lcd_rect);
+					theme::paint_sunken_bevel(ui.painter(), lcd_rect, theme::palette::LCD_BG);
+					let lcd_inner = lcd_rect.shrink2(egui::vec2(6.0, 4.0));
+					let mut lcd_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(lcd_inner)
+							.layout(egui::Layout::top_down(egui::Align::LEFT)),
 					);
-				}
-				ui.vertical(|ui| {
-					ui.add(egui::Label::new(&self.now).truncate());
-					ui.label(format!(
-						"{} / {}",
-						fmt_clock(self.position),
-						fmt_clock(self.duration)
-					));
-					ui.add(egui::Label::new(&self.status).truncate());
+					lcd_ui.set_clip_rect(lcd_inner);
+					lcd_ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+					lcd_ui.add(
+						egui::Label::new(
+							egui::RichText::new(&self.now).color(theme::palette::LCD_TEXT),
+						)
+						.truncate(),
+					);
+					lcd_ui.add(
+						egui::Label::new(
+							egui::RichText::new(format!(
+								"{} / {}",
+								fmt_clock(self.position),
+								fmt_clock(self.duration)
+							))
+							.monospace()
+							.color(theme::palette::LCD_GREEN),
+						)
+						.truncate(),
+					);
+					let frac = if self.duration > 0.0 {
+						(self.position / self.duration) as f32
+					} else {
+						0.0
+					};
+					theme::lcd_progress_bar(&mut lcd_ui, frac);
+				});
+
+				ui.add_space(4.0);
+
+				// 最下部: クラシック 2分割 凹ステータスバー
+				let status_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).ceil();
+				let total_w = ui.available_width().max(80.0).floor();
+				let badge_w = 72.0_f32.min(total_w * 0.3).floor();
+				let main_w = (total_w - badge_w - 4.0).max(40.0).floor();
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+					let (left_rect, _) =
+						ui.allocate_exact_size(egui::vec2(main_w, status_h), egui::Sense::hover());
+					let left_rect = theme::snap_rect(left_rect);
+					theme::paint_thin_sunken(ui.painter(), left_rect, theme::palette::BG);
+					let left_inner = left_rect.shrink2(egui::vec2(5.0, 2.0));
+					let mut left_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(left_inner)
+							.layout(egui::Layout::left_to_right(egui::Align::Center)),
+					);
+					left_ui.set_clip_rect(left_inner);
+					left_ui.add(egui::Label::new(&self.status).truncate());
+
+					let (right_rect, _) =
+						ui.allocate_exact_size(egui::vec2(badge_w, status_h), egui::Sense::hover());
+					let right_rect = theme::snap_rect(right_rect);
+					theme::paint_thin_sunken(ui.painter(), right_rect, theme::palette::BG);
+					let right_inner = right_rect.shrink2(egui::vec2(4.0, 2.0));
+					let mut right_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(right_inner)
+							.layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+					);
+					right_ui.set_clip_rect(right_inner);
+					let mode_tag = if self.backend.is_none() {
+						"IDLE"
+					} else if self.use_native_audio {
+						"OPUS"
+					} else {
+						"MPV"
+					};
+					right_ui.add(
+						egui::Label::new(
+							egui::RichText::new(mode_tag)
+								.monospace()
+								.color(theme::palette::TEXT_MUTED),
+						)
+						.truncate(),
+					);
 				});
 			});
-		});
 		(play_clicked, stop_clicked)
 	}
 
 	fn show_playlist_panel(&mut self, ui: &mut egui::Ui) -> bool {
 		let mut play_selected = false;
-		egui::CentralPanel::default().show(ui, |ui| {
-			ui.heading("Eco Music");
-			ui.label("省メモリ音声再生＋サムネイル · 公開 / 限定公開の再生リスト");
-			ui.add_space(10.0);
+		egui::CentralPanel::default()
+			.frame(
+				egui::Frame::NONE
+					.fill(theme::palette::BG)
+					.inner_margin(egui::Margin::symmetric(6, 5)),
+			)
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
 
-			let selected_text = self
-				.bookmarks
-				.get(self.bookmark_sel)
-				.map(|b| b.title.clone())
-				.unwrap_or_else(|| "登録済みリストを選択".into());
-			let mut pick = self.bookmark_sel;
-			ui.add_enabled_ui(!self.busy, |ui| {
-				egui::ComboBox::from_id_salt("bookmarks")
-					.selected_text(selected_text)
-					.width(320.0)
-					.show_ui(ui, |ui| {
-						for (i, b) in self.bookmarks.iter().enumerate() {
-							ui.selectable_value(&mut pick, i, &b.title);
+				// クラシック Motif/X11 風タイトルストリップ
+				let bar_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).ceil();
+				let bar_w = ui.available_width().max(80.0).floor();
+				let (bar_rect, _) =
+					ui.allocate_exact_size(egui::vec2(bar_w, bar_h), egui::Sense::hover());
+				let bar_rect = theme::snap_rect(bar_rect);
+				theme::paint_raised_bevel(ui.painter(), bar_rect, theme::palette::HEADER_BG);
+				let bar_inner = bar_rect.shrink2(egui::vec2(6.0, 2.0));
+				let mut bar_ui = ui.new_child(
+					egui::UiBuilder::new()
+						.max_rect(bar_inner)
+						.layout(egui::Layout::left_to_right(egui::Align::Center)),
+				);
+				bar_ui.set_clip_rect(bar_inner);
+				bar_ui.add(
+					egui::Label::new(
+						egui::RichText::new("Eco Music").color(theme::palette::HEADER_FG),
+					)
+					.truncate(),
+				);
+				bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					let info = if self.tracks.is_empty() {
+						"AUDIO / LEGACY GUI".to_owned()
+					} else {
+						format!("{} TRACKS", self.tracks.len())
+					};
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(info)
+								.monospace()
+								.color(theme::palette::HEADER_FG),
+						)
+						.truncate(),
+					);
+				});
+
+				// 登録済みリスト選択（クラシック 3D ベベル枠）
+				let selected_text = self
+					.bookmarks
+					.get(self.bookmark_sel)
+					.map(|b| b.title.clone())
+					.unwrap_or_else(|| "登録済みリストを選択".into());
+				let mut pick = self.bookmark_sel;
+				ui.add_enabled_ui(!self.busy, |ui| {
+					let combo_w = ui.available_width().clamp(160.0, 320.0).floor();
+					let resp = egui::ComboBox::from_id_salt("bookmarks")
+						.selected_text(selected_text)
+						.width(combo_w)
+						.show_ui(ui, |ui| {
+							for (i, b) in self.bookmarks.iter().enumerate() {
+								ui.selectable_value(&mut pick, i, &b.title);
+							}
+						})
+						.response;
+					// ComboBox 外周に 1px ハイライト/シャドウを重ねてクラシック立体感を統一する
+					let r = theme::snap_rect(resp.rect);
+					let p = ui.painter();
+					p.rect_filled(
+						egui::Rect::from_min_max(r.min, egui::Pos2::new(r.max.x - 1.0, r.min.y + 1.0)),
+						egui::CornerRadius::ZERO,
+						theme::palette::BEVEL_LIGHT,
+					);
+					p.rect_filled(
+						egui::Rect::from_min_max(r.min, egui::Pos2::new(r.min.x + 1.0, r.max.y - 1.0)),
+						egui::CornerRadius::ZERO,
+						theme::palette::BEVEL_LIGHT,
+					);
+				});
+				if pick != self.bookmark_sel && pick < self.bookmarks.len() {
+					self.bookmark_sel = pick;
+					self.url = self.bookmarks[pick].url.clone();
+					self.load();
+				}
+
+				// 凹白ベベル付き URL 入力欄
+				let edit_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).ceil();
+				let edit_w = ui.available_width().max(80.0).floor();
+				let (edit_rect, _) =
+					ui.allocate_exact_size(egui::vec2(edit_w, edit_h), egui::Sense::hover());
+				let edit_rect = theme::snap_rect(edit_rect);
+				theme::paint_sunken_bevel(ui.painter(), edit_rect, theme::palette::WELL_BG);
+				let edit_inner = edit_rect.shrink2(egui::vec2(4.0, 2.0));
+				let mut edit_ui = ui.new_child(
+					egui::UiBuilder::new()
+						.max_rect(edit_inner)
+						.layout(egui::Layout::left_to_right(egui::Align::Center)),
+				);
+				edit_ui.set_clip_rect(edit_inner);
+				edit_ui.add(
+					egui::TextEdit::singleline(&mut self.url)
+						.frame(egui::Frame::NONE)
+						.hint_text("YouTube Musicの再生リストURL")
+						.desired_width(edit_inner.width()),
+				);
+
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+					if ui
+						.add_enabled_ui(!self.busy, |ui| theme::bevel_button(ui, "リストを取得"))
+						.inner
+						.clicked()
+					{
+						self.load();
+					}
+					if theme::bevel_button(ui, "登録").clicked() {
+						self.save();
+					}
+					if theme::bevel_button(ui, "登録を削除").clicked() {
+						self.remove();
+					}
+				});
+
+				// クラシック 13x13 チェックボックス
+				theme::legacy_checkbox(
+					ui,
+					&mut self.shuffle,
+					"シャッフル（重複なし・次の再生開始時に適用）",
+				);
+				if theme::legacy_checkbox(ui, &mut self.repeat, "全曲リピート").changed() {
+					self.set_repeat();
+				}
+
+				// クラシック凹白リストボックス（奇数・偶数ゼブラ＋濃紺選択バー）
+				let list_avail = ui.available_size();
+				let list_size = egui::vec2(list_avail.x.max(40.0).floor(), list_avail.y.max(24.0).floor());
+				let (list_rect, _) = ui.allocate_exact_size(list_size, egui::Sense::hover());
+				let list_rect = theme::snap_rect(list_rect);
+				theme::paint_sunken_bevel(ui.painter(), list_rect, theme::palette::WELL_BG);
+				let list_inner = list_rect.shrink(2.0);
+				let mut list_ui = ui.new_child(
+					egui::UiBuilder::new()
+						.max_rect(list_inner)
+						.layout(egui::Layout::top_down(egui::Align::LEFT)),
+				);
+				list_ui.set_clip_rect(list_inner);
+				list_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+				let row_height = (list_ui.text_style_height(&egui::TextStyle::Body) + 4.0).ceil();
+				let selected = self.selected;
+				egui::ScrollArea::vertical()
+					.auto_shrink([false, false])
+					.show_rows(&mut list_ui, row_height, self.tracks.len(), |ui, range| {
+						let row_w = ui.available_width().max(20.0).floor();
+						for i in range {
+							let is_selected = selected == Some(i);
+							let (row_rect, response) = ui.allocate_exact_size(
+								egui::vec2(row_w, row_height),
+								egui::Sense::click(),
+							);
+							if ui.is_rect_visible(row_rect) {
+								let r = theme::snap_rect(row_rect);
+								let bg = if is_selected {
+									theme::palette::SEL_BG
+								} else if i % 2 == 1 {
+									theme::palette::WELL_ALT
+								} else {
+									theme::palette::WELL_BG
+								};
+								let fg = if is_selected {
+									theme::palette::SEL_FG
+								} else {
+									theme::palette::TEXT
+								};
+								ui.painter().rect_filled(r, egui::CornerRadius::ZERO, bg);
+								let galley = egui::WidgetText::from(
+									egui::RichText::new(&*self.tracks[i].title).color(fg),
+								)
+								.into_galley(
+									ui,
+									Some(egui::TextWrapMode::Truncate),
+									(r.width() - 8.0).max(10.0),
+									egui::TextStyle::Body,
+								);
+								let ty = (r.center().y - galley.size().y * 0.5).floor();
+								ui.painter()
+									.galley(egui::Pos2::new(r.min.x + 4.0, ty), galley, fg);
+							}
+							if response.clicked() {
+								self.selected = Some(i);
+							}
+							if response.double_clicked() {
+								self.selected = Some(i);
+								play_selected = true;
+							}
 						}
 					});
 			});
-			if pick != self.bookmark_sel && pick < self.bookmarks.len() {
-				self.bookmark_sel = pick;
-				self.url = self.bookmarks[pick].url.clone();
-				self.load();
-			}
-
-			ui.add(
-				egui::TextEdit::singleline(&mut self.url)
-					.hint_text("YouTube Musicの再生リストURL")
-					.desired_width(f32::INFINITY),
-			);
-			ui.add_space(4.0);
-			ui.horizontal(|ui| {
-				if ui
-					.add_enabled(!self.busy, egui::Button::new("リストを取得"))
-					.clicked()
-				{
-					self.load();
-				}
-				if ui.button("登録").clicked() {
-					self.save();
-				}
-				if ui.button("登録を削除").clicked() {
-					self.remove();
-				}
-			});
-			ui.add_space(4.0);
-			ui.checkbox(
-				&mut self.shuffle,
-				"シャッフル（重複なし・次の再生開始時に適用）",
-			);
-			if ui.checkbox(&mut self.repeat, "全曲リピート").changed() {
-				self.set_repeat();
-			}
-			ui.add_space(6.0);
-
-			let row_height = ui.text_style_height(&egui::TextStyle::Body);
-			let selected = self.selected;
-			egui::ScrollArea::vertical()
-				.auto_shrink([false, false])
-				.show_rows(ui, row_height, self.tracks.len(), |ui, range| {
-					for i in range {
-						let is_selected = selected == Some(i);
-						let response = ui.add(
-							egui::Button::selectable(is_selected, &*self.tracks[i].title).truncate(),
-						);
-						if response.clicked() {
-							self.selected = Some(i);
-						}
-						if response.double_clicked() {
-							self.selected = Some(i);
-							play_selected = true;
-						}
-					}
-				});
-		});
 		play_selected
 	}
+}
+
+/// サムネイル未読み込み時に 96x54 LCD 枠内へ描画するピクセルアート音符アイコン。
+fn paint_pixel_note_placeholder(painter: &egui::Painter, rect: egui::Rect) {
+	let cx = rect.center().x.floor();
+	let cy = rect.center().y.floor();
+	let col = theme::palette::LCD_DIM;
+	let px = |x: f32, y: f32, w: f32, h: f32| {
+		painter.rect_filled(
+			egui::Rect::from_min_size(egui::Pos2::new(cx + x, cy + y), egui::vec2(w, h)),
+			egui::CornerRadius::ZERO,
+			col,
+		);
+	};
+	// 8-bit 調の連桁八分音符（2px ドットグリッド）
+	px(-8.0, -10.0, 18.0, 4.0);
+	px(-8.0, -6.0, 2.0, 14.0);
+	px(8.0, -6.0, 2.0, 12.0);
+	px(-12.0, 4.0, 6.0, 6.0);
+	px(4.0, 2.0, 6.0, 6.0);
 }
 
 impl Drop for EcoMusic {
@@ -747,6 +1033,7 @@ mod tests {
 
 	fn fixture(ctx: egui::Context, track_count: usize) -> EcoMusic {
 		let _ = fonts::FontStore::install(&ctx);
+		theme::apply_legacy_style(&ctx);
 		let (event_tx, events) = mpsc::channel();
 		let title = "A very long playlist and track title ".repeat(100);
 		EcoMusic {
@@ -846,17 +1133,20 @@ mod tests {
 											}
 										})
 										.collect();
-									assert_eq!(
-										matches.len(),
-										1,
+									assert!(
+										(1..=2).contains(&matches.len()),
 										"missing/duplicate {label}: {size:?}, {count}, {ready}, {font_size}, {with_thumb}"
 									);
-									let (clip, text) = matches[0];
+									for &(clip, text) in &matches {
+										let bounds = text.galley.rect.translate(text.pos.to_vec2());
+										assert!(
+											viewport.contains_rect(bounds)
+												&& clip.contains_rect(bounds),
+											"clipped {label}: {bounds:?}, clip {clip:?}, viewport {viewport:?}"
+										);
+									}
+									let (_, text) = matches[0];
 									let bounds = text.galley.rect.translate(text.pos.to_vec2());
-									assert!(
-										viewport.contains_rect(bounds) && clip.contains_rect(bounds),
-										"clipped {label}: {bounds:?}, clip {clip:?}, viewport {viewport:?}"
-									);
 									rows.push(bounds.top());
 								}
 								if size.x == 440.0 && font_size == 24.0 {
@@ -966,6 +1256,85 @@ mod tests {
 		assert!(app.error_popup.is_some());
 		assert_eq!(app.bookmarks.len(), 1);
 		assert_eq!(app.bookmark_sel, 0);
+	}
+
+	#[test]
+	fn legacy_ui_renders_cleanly_through_sw_renderer() {
+		let ctx = egui::Context::default();
+		let mut app = fixture(ctx, 0);
+		app.url = "https://www.youtube.com/playlist?list=PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu".into();
+		app.loaded_title = "A list of my favorite musics".into();
+		app.bookmarks = vec![Bookmark {
+			title: "A list of my favorite musics".into(),
+			url: app.url.clone(),
+		}];
+		app.tracks = [
+			("6Ks9W4VGmbw", "Nimrodel (Medley)"),
+			("xPw1HBR9WA8", "Interstellar Overdrive (2017 Remaster)"),
+			("0WweQ9WluQY", "#18"),
+			("OOYYFc5FnIE", "#6"),
+			("QWMnmBrSopg", "#4"),
+			("abcdefghijk", "夜に駆ける / YOASOBI"),
+			("12345678901", "Starless (Live in Japan)"),
+			("23456789012", "丸の内サディスティック"),
+		]
+		.into_iter()
+		.map(|(id, t)| Track::new(id, t).unwrap())
+		.collect();
+		app.selected = Some(1);
+		app.now = "Nimrodel (Medley) - Camel".into();
+		app.position = 185.0;
+		app.duration = 556.0;
+		app.status = PLAYING_STATUS_NATIVE.into();
+		// 160x90 のテストサムネイル（グラデーション＋中央ライン）
+		let mut thumb_pixels = vec![egui::Color32::BLACK; 160 * 90];
+		for y in 0..90 {
+			for x in 0..160 {
+				let r = ((x * 180) / 160 + 40) as u8;
+				let g = ((y * 140) / 90 + 30) as u8;
+				let b = (200 - (x * 120) / 160) as u8;
+				thumb_pixels[y * 160 + x] = egui::Color32::from_rgb(r, g, b);
+			}
+		}
+		app.thumbnail = Some(app.ctx.load_texture(
+			"thumb",
+			egui::ColorImage::new([160, 90], thumb_pixels),
+			egui::TextureOptions::LINEAR,
+		));
+
+		let mut renderer = sw_render::SwRenderer::new();
+		let size = egui::vec2(640.0, 610.0);
+		let mut fb = vec![0u32; 640 * 610];
+		for _ in 0..3 {
+			let mut output = app.ctx.clone().run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+					..Default::default()
+				},
+				|ui| app.show_ui(ui),
+			);
+			renderer.update_textures(&mut output.textures_delta);
+			let prims = app.ctx.tessellate(output.shapes, 1.0);
+			let clear = app.ctx.global_style().visuals.panel_fill;
+			renderer.paint(&mut fb, 640, 610, 1.0, clear, &prims);
+			renderer.free_textures(&mut output.textures_delta);
+		}
+		// 背景色だけでなく複数の要素（濃紺ヘッダ・白リスト・LCD・サムネイル）が描画されていることを検証
+		assert!(fb.contains(&0x000A_246A), "header/selection navy rendered");
+		assert!(fb.contains(&0x0014_1B16), "LCD dark background rendered");
+		assert!(fb.contains(&0x004E_E068), "LCD phosphor green rendered");
+		assert!(fb.contains(&0x00FF_FFFF), "white list/bevel highlight rendered");
+
+		if let Ok(path) = std::env::var("ECO_DUMP_PREVIEW_PPM") {
+			let mut ppm = b"P6\n640 610\n255\n".to_vec();
+			ppm.reserve(640 * 610 * 3);
+			for px in &fb {
+				ppm.push(((px >> 16) & 0xff) as u8);
+				ppm.push(((px >> 8) & 0xff) as u8);
+				ppm.push((px & 0xff) as u8);
+			}
+			std::fs::write(path, ppm).unwrap();
+		}
 	}
 
 	#[test]

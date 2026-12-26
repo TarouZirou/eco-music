@@ -2,7 +2,7 @@
 
 YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の超省メモリプレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中の動画サムネイルのみを1枚ずつ軽量表示します。
-LinuxアプリはRust（egui + Pure-Rust CPUソフトウェア描画 + インプロセス WebM/Opus 再生エンジン）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバや常駐 `mpv` プロセスを一切使わずに再生できます（定常再生時 **RSS 22.2 MiB / PSS 14.3 MiB / 平均CPU 1.7%**）。
+LinuxアプリはRust（egui + ピクセルパーフェクトなレガシーLinux調GUI + Pure-Rust CPUソフトウェア描画 + インプロセス WebM/Opus 再生エンジン）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバや常駐 `mpv` プロセスを一切使わずに再生できます（定常再生時 **RSS 22.2 MiB / PSS 14.3 MiB / 平均CPU 1.7%**）。
 Googleの公式クライアントではありません。
 
 ## 機能と範囲
