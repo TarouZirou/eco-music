@@ -5,3 +5,8 @@ local.properties
 *.apk
 *.keystore
 .venv/
+pkg/
+*.pkg.tar.*
+eco-music-*.tar.gz
+src/eco-music-*/
+src/eco-music-*.tar.gz

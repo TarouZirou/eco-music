@@ -1,4 +1,4 @@
-# Eco Music 0.2.1
+# Eco Music 0.3.0
 
 YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の超省メモリプレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中の動画サムネイルのみを1枚ずつ軽量表示します。
@@ -50,12 +50,15 @@ cargo build --release
 ./target/release/eco-music
 ```
 
-### PKGBUILDでインストール
+### PKGBUILDでインストール（Arch Linux）
+
+最新の `main` ブランチを取得したうえで、リポジトリ直下で実行します。
 
 ```sh
 makepkg -si
 ```
 
+既に `eco-music-0.3.0-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.3.0-1-x86_64.pkg.tar.zst` でも導入できます。
 アプリケーションメニューの「Eco Music」から起動できます。バイナリは`/usr/bin/eco-music`、
 デスクトップエントリは`/usr/share/applications/dev.sapi.eco-music.desktop`に配置されます。
 

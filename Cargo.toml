@@ -1,8 +1,8 @@
 [package]
 name = "eco-music"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-description = "YouTube Musicの公開・限定公開再生リストを聴く音声専用プレーヤー（egui UI・CPU描画・mpv IPC）"
+description = "YouTube Musicの公開・限定公開再生リストを聴く超省メモリ・サムネイル対応レガシーGUIプレーヤー"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/TarouZirou/eco-music"
 keywords = ["music", "youtube", "mpv", "audio"]

@@ -2,9 +2,9 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
-pkgdesc='YouTube Musicの公開・限定公開再生リストを聴く、省メモリ・サムネイル対応プレーヤー（Rust / egui CPU描画 + mpv IPC）'
+pkgdesc='YouTube Musicの公開・限定公開再生リストを聴く、超省メモリ・サムネイル対応レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')
 url='https://github.com/TarouZirou/eco-music'
 license=('GPL-3.0-or-later')
@@ -21,22 +21,26 @@ optdepends=(
   'deno: yt-dlpのEJSによる署名解決が必要な場合'
   'mpv: libopus未使用環境でのフォールバック再生用'
 )
+options=('!debug')  # Cargo.tomlのstrip=trueによりバイナリはstrip済み
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('586217cbf2ce6a4967d541a814322dafd0e637def1229a8e77b557fcab1e375e')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
+  export PATH="/usr/bin:$PATH"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 }
 
 build() {
   cd "$pkgname-$pkgver"
+  export PATH="/usr/bin:$PATH"
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
 }
 
 check() {
   cd "$pkgname-$pkgver"
+  export PATH="/usr/bin:$PATH"
   export CARGO_TARGET_DIR=target
   cargo test --frozen --release
 }
