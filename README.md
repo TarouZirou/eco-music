@@ -1,27 +1,27 @@
 # Eco Music 0.2.1
 
-YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の省メモリプレーヤーです。
+YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の超省メモリプレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中の動画サムネイルのみを1枚ずつ軽量表示します。
-LinuxアプリはRust（egui + Pure-Rust CPUソフトウェア描画 + mpv IPC）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバを一切ロードしません。
+LinuxアプリはRust（egui + Pure-Rust CPUソフトウェア描画 + インプロセス WebM/Opus 再生エンジン）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバや常駐 `mpv` プロセスを一切使わずに再生できます（定常再生時 **RSS 22.2 MiB / PSS 14.3 MiB / 平均CPU 1.7%**）。
 Googleの公式クライアントではありません。
 
 ## 機能と範囲
 
 | 項目 | Linux | Android |
 |---|---|---|
-| 実装 | Rust（egui + CPUソフトウェア描画 / mpv IPC） | Java / Android標準View |
-| 再生エンジン | mpv（再生時のみ遅延起動・停止時終了） | Media3 ExoPlayer（映像・字幕トラック無効） |
-| YouTube抽出 | 外部yt-dlp（`--lazy-playlist` ストリーミング取得） | NewPipeExtractor |
+| 実装 | Rust（egui + CPUソフトウェア描画 + インプロセス WebM/Opus） | Java / Android標準View |
+| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + ALSA/PulseAudio（非Opus時は `mpv` フォールバック） | Media3 ExoPlayer（映像・字幕トラック無効） |
+| YouTube抽出 | 単発 `yt-dlp`（`--lazy-playlist` ストリーミング取得・次曲URL先行解決） | NewPipeExtractor |
 | サムネイル表示 | 再生中の1曲のみ（`curl` + `zune-jpeg`、最大160×90・約57KiB、停止時に即解放） | 再生中の1曲のみ（OkHttp共有 + `RGB_565`・約115KiB、停止・非表示時に解放） |
-| 再生リスト | URL取得・登録・選択・削除、最大200件 | 同左、共有メニューからURL受付 |
+| 再生リスト | URL取得・登録・選択・削除、最大200件、起動引数（`--play <URL>`）対応 | 同左、共有メニューからURL受付 |
 | 曲数 | 無制限（リスト全件をストリーミング取得） | 無制限（全ページを取得） |
 | シャッフル | 開始時にインデックス順列で非破壊シャッフル | 同左 |
 | 全曲リピート | 任意 | 任意 |
 | バックグラウンド | ウィンドウ最小化中も再生（最小化中はフレームバッファ解放） | MediaSessionService / メディア通知 |
 | 外部操作 | アプリ内ボタン | 通知・対応イヤホンのメディアボタン |
-| 音声の先読み | 最大90秒・圧縮データ上限4MiB、後方256KiB（Opus優先） | 最大90秒・サンプルバッファ目標4MiB、後方0秒 |
-| 通信エラー | mpv/FFmpeg再接続、再生不可の曲は次へ | Media3内部リトライ＋URL再抽出を2/4/8秒後、以後停止 |
-| 次の曲 | mpvのprefetch-playlist | 次曲の音声URL先行解決、Media3の連続キュー |
+| 音声の先読み | HTTP/1.1 Range チャンク（512KiB単位・上限1.5MiB、約90〜170秒） | 最大90秒・サンプルバッファ目標4MiB、後方0秒 |
+| 通信エラー | チャンク取得の指数バックオフ再試行、再生不可の曲は次へ | Media3内部リトライ＋URL再抽出を2/4/8秒後、以後停止 |
+| 次の曲 | 再生開始と同時に次曲URLをバックグラウンド先行解決 | 次曲の音声URL先行解決、Media3の連続キュー |
 
 「重複なし」は各リストエントリーを一巡につき一度再生する意味です。
 元リストに同じ曲が複数登録されている場合、その重複は保持します。
@@ -37,7 +37,8 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 依存パッケージを導入します。
 
 ```sh
-sudo pacman -Syu --needed mpv yt-dlp curl noto-fonts-cjk
+sudo pacman -Syu --needed yt-dlp curl opus alsa-lib noto-fonts-cjk
+# 非Opusフォールバック用（任意）: mpv
 ```
 
 ソースから実行する場合（Rust 1.85以上）:
@@ -62,7 +63,7 @@ makepkg -si
 
 GitHubの[Releases](https://github.com/TarouZirou/eco-music/releases)から
 `eco-music-0.2.1-x86_64` を取得し、実行権限を付けて起動します。
-依存パッケージ（`mpv` `yt-dlp` `curl` `noto-fonts-cjk`）は別途導入してください。
+依存パッケージ（`yt-dlp` `curl` `opus` `alsa-lib` `noto-fonts-cjk`、フォールバック用に任意で `mpv`）は別途導入してください。
 
 ```sh
 chmod +x eco-music-0.2.1-x86_64
@@ -84,8 +85,8 @@ chmod +x eco-music-0.2.1-x86_64
 4. シャッフル・全曲リピートを指定し「再生」。曲のダブルクリックでその曲を先頭にできます。
 5. 聴き続けるときは最小化します。ウィンドウを閉じると再生も終了します。
 
-他のLinuxでもRust、mpv、yt-dlp、curl、CJKフォントがあればビルド・起動できます。
-Ubuntu/Debianでは`sudo apt install librust-cargo-dev mpv yt-dlp curl fonts-noto-cjk`相当が必要です。
+他のLinuxでもRust、yt-dlp、curl、libopus、ALSA/PulseAudio、CJKフォントがあればビルド・起動できます。
+Ubuntu/Debianでは`sudo apt install librust-cargo-dev yt-dlp curl libopus0 libasound2t64 fonts-noto-cjk`相当が必要です（任意で `mpv`）。
 古いyt-dlpはYouTubeの変更に追従できないことがあります。
 
 yt-dlpのYouTube抽出には対応するEJSコンポーネント（Deno）が必要な場合があります。

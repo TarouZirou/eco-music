@@ -1,6 +1,7 @@
-//! Eco Music / Linux: UI非依存の中核部品（yt-dlp抽出・ブックマーク・mpv IPC・サムネイル取得）。
-//! 認証情報や音声・画像データは永続化しない。
+//! Eco Music / Linux: UI非依存の中核部品（インプロセスWebM/Opus再生・yt-dlp抽出・ブックマーク・
+//! フォールバックmpv IPC・サムネイル取得）。認証情報や音声・画像データは永続化しない。
 
+pub mod audio;
 pub mod bookmarks;
 pub mod extract;
 pub mod player;

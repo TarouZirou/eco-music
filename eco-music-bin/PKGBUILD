@@ -11,14 +11,16 @@ license=('GPL-3.0-or-later')
 provides=('eco-music')
 conflicts=('eco-music')
 depends=(
-  'mpv'
   'yt-dlp'
-  'curl'             # 再生中動画のサムネイル取得用
+  'curl'             # 音声チャンク取得・再生中サムネイル取得用
+  'opus'             # インプロセスOpusデコード用
+  'alsa-lib'         # 省メモリPCM音声出力用
   'noto-fonts-cjk'   # 日本語UI表示用フォント
   'hicolor-icon-theme'
 )
 optdepends=(
   'deno: yt-dlpのEJSによる署名解決が必要な場合'
+  'mpv: libopus未使用環境でのフォールバック再生用'
 )
 options=('!debug')  # 配布バイナリはstrip済みのためデバッグ分割しない
 source=("eco-music-$pkgver-x86_64::https://github.com/TarouZirou/eco-music/releases/download/v$pkgver/eco-music-$pkgver-x86_64"

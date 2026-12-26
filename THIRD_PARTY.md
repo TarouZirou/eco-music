@@ -7,13 +7,17 @@
 | egui / egui-winit 0.36 | MIT OR Apache-2.0 | https://github.com/emilk/egui/tree/0.36.1 |
 | winit 0.30 | Apache-2.0 | https://github.com/rust-windowing/winit |
 | softbuffer 0.4 | MIT OR Apache-2.0 | https://github.com/rust-windowing/softbuffer |
+| wayland-client / wayland-backend 0.31 / 0.3 | MIT | https://github.com/Smithay/wayland-rs |
+| raw-window-handle 0.6 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/raw-window-handle |
 | zune-jpeg / zune-core 0.5 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | serde 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_json 1 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | rand 0.10 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-random/rand |
 | url 2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url |
 | libc 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
-| mpv (external, not bundled) | GPL-2.0-or-later or LGPL-2.1-or-later, depending on build | https://github.com/mpv-player/mpv |
+| libopus (dynamically loaded, not bundled) | BSD-3-Clause | https://opus-codec.org/ |
+| alsa-lib / libpulse-simple (dynamically loaded, not bundled) | LGPL-2.1-or-later | https://www.alsa-project.org/ |
+| mpv (optional external fallback, not bundled) | GPL-2.0-or-later or LGPL-2.1-or-later, depending on build | https://github.com/mpv-player/mpv |
 | yt-dlp (external, not bundled) | Unlicense; distributions may include differently licensed dependencies | https://github.com/yt-dlp/yt-dlp |
 | curl (external, not bundled) | curl (MIT/X derivate) | https://curl.se/ |
 

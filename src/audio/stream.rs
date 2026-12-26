@@ -1,0 +1,339 @@
+//! HTTP/1.1 Range チャンクによる有界リングバッファ音声ストリーマー。
+//!
+//! 1回あたり 512 KiB（Opus 70〜128kbps で約 30〜60 秒分）を単発 `curl --http1.1 -r` で取得し、
+//! 完了次第 `curl` を即終了させるため、再生中の常駐 HTTP/TLS メモリは 0 B になる。
+//! メモリ内バッファ上限は 1.5 MiB（最大約 90〜170 秒の先読み）。
+
+use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const CHUNK_BYTES: u64 = 512 * 1024;
+/// バッファ上限（1.5 MiB = 128kbps で約96秒、70kbps で約175秒の先読み）。
+const MAX_BUFFER_BYTES: usize = 3 * 512 * 1024;
+/// この残量を下回ったら次チャンクを先行取得する（512 KiB ≒ 30〜60秒の余裕）。
+const LOW_WATER_BYTES: usize = 512 * 1024;
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RETRIES: u32 = 3;
+
+struct SharedBuffer {
+	bytes: VecDeque<u8>,
+	eof: bool,
+	error: bool,
+	buffering: bool,
+}
+
+pub struct ChunkedHttpsStream {
+	shared: Arc<(Mutex<SharedBuffer>, Condvar)>,
+	cancel: Arc<AtomicBool>,
+	worker: Option<std::thread::JoinHandle<()>>,
+	on_buffering: Option<Box<dyn Fn(bool) + Send>>,
+	was_buffering: bool,
+}
+
+impl ChunkedHttpsStream {
+	pub fn start(
+		url: String,
+		content_length: Option<u64>,
+		cancel: Arc<AtomicBool>,
+		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
+	) -> Self {
+		let shared = Arc::new((
+			Mutex::new(SharedBuffer {
+				bytes: VecDeque::with_capacity(512 * 1024),
+				eof: false,
+				error: false,
+				buffering: false,
+			}),
+			Condvar::new(),
+		));
+		let shared_w = Arc::clone(&shared);
+		let cancel_w = Arc::clone(&cancel);
+		let worker = std::thread::spawn(move || {
+			fetch_loop(&url, content_length, &shared_w, &cancel_w);
+		});
+		Self {
+			shared,
+			cancel,
+			worker: Some(worker),
+			on_buffering,
+			was_buffering: false,
+		}
+	}
+
+	/// キャンセル通知を行い、待機中の `read` とバックグラウンド取得を即時解除する。
+	pub fn wake_cancel(&self) {
+		self.cancel.store(true, Ordering::SeqCst);
+		self.shared.1.notify_all();
+	}
+}
+
+impl Read for ChunkedHttpsStream {
+	fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+		if dst.is_empty() {
+			return Ok(0);
+		}
+		let (lock, cv) = &*self.shared;
+		let mut guard = lock.lock().unwrap();
+		loop {
+			if self.cancel.load(Ordering::Relaxed) {
+				return Ok(0);
+			}
+			if !guard.bytes.is_empty() {
+				if self.was_buffering {
+					self.was_buffering = false;
+					guard.buffering = false;
+					if let Some(cb) = &self.on_buffering {
+						cb(false);
+					}
+				}
+				let mut copied = 0;
+				while copied < dst.len() {
+					let (front, _) = guard.bytes.as_slices();
+					if front.is_empty() {
+						break;
+					}
+					let n = front.len().min(dst.len() - copied);
+					dst[copied..copied + n].copy_from_slice(&front[..n]);
+					guard.bytes.drain(..n);
+					copied += n;
+				}
+				if guard.bytes.len() <= LOW_WATER_BYTES {
+					cv.notify_all();
+				}
+				return Ok(copied);
+			}
+			if guard.eof {
+				return Ok(0);
+			}
+			if guard.error {
+				return Err(io::Error::other("音声ストリームの通信エラー"));
+			}
+			if !self.was_buffering {
+				self.was_buffering = true;
+				guard.buffering = true;
+				if let Some(cb) = &self.on_buffering {
+					cb(true);
+				}
+			}
+			let (g, _) = cv
+				.wait_timeout(guard, Duration::from_millis(100))
+				.unwrap();
+			guard = g;
+		}
+	}
+}
+
+impl Drop for ChunkedHttpsStream {
+	fn drop(&mut self) {
+		self.wake_cancel();
+		if let Some(worker) = self.worker.take() {
+			let _ = worker.join();
+		}
+	}
+}
+
+fn fetch_loop(
+	url: &str,
+	content_length: Option<u64>,
+	shared: &(Mutex<SharedBuffer>, Condvar),
+	cancel: &AtomicBool,
+) {
+	let (lock, cv) = shared;
+	let mut offset = 0u64;
+	loop {
+		if cancel.load(Ordering::Relaxed) {
+			break;
+		}
+		if let Some(total) = content_length
+			&& offset >= total
+		{
+			let mut g = lock.lock().unwrap();
+			g.eof = true;
+			cv.notify_all();
+			break;
+		}
+		// バッファに十分な先読みがある間は curl を起動せずスリープ（0% CPU / 0 B HTTP RAM）
+		{
+			let mut g = lock.lock().unwrap();
+			while !cancel.load(Ordering::Relaxed) && g.bytes.len() > LOW_WATER_BYTES {
+				let (next_g, _) = cv.wait_timeout(g, Duration::from_millis(200)).unwrap();
+				g = next_g;
+			}
+			if cancel.load(Ordering::Relaxed) || g.bytes.len() >= MAX_BUFFER_BYTES {
+				if cancel.load(Ordering::Relaxed) {
+					break;
+				}
+				continue;
+			}
+		}
+
+		let end = match content_length {
+			Some(total) => (offset + CHUNK_BYTES - 1).min(total.saturating_sub(1)),
+			None => offset + CHUNK_BYTES - 1,
+		};
+
+		let mut chunk = None;
+		for attempt in 0..=MAX_RETRIES {
+			if cancel.load(Ordering::Relaxed) {
+				break;
+			}
+			match fetch_range_chunk(url, offset, end, cancel) {
+				Ok(data) => {
+					chunk = Some(data);
+					break;
+				}
+				Err(FetchErr::Cancelled) => break,
+				Err(FetchErr::RangeEnd) => {
+					chunk = Some(Vec::new());
+					break;
+				}
+				Err(FetchErr::Transient) if attempt < MAX_RETRIES => {
+					let wait = Duration::from_secs(1 << attempt);
+					let deadline = Instant::now() + wait;
+					while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+						std::thread::sleep(Duration::from_millis(50));
+					}
+				}
+				Err(FetchErr::Transient) => break,
+			}
+		}
+
+		match chunk {
+			Some(data) if data.is_empty() => {
+				let mut g = lock.lock().unwrap();
+				g.eof = true;
+				cv.notify_all();
+				break;
+			}
+			Some(data) => {
+				let received = data.len() as u64;
+				offset += received;
+				let hit_eof = received < (end - offset + received + 1)
+					|| content_length.is_some_and(|total| offset >= total);
+				let mut g = lock.lock().unwrap();
+				g.bytes.extend(data);
+				if hit_eof {
+					g.eof = true;
+				}
+				cv.notify_all();
+				if hit_eof {
+					break;
+				}
+			}
+			None => {
+				if !cancel.load(Ordering::Relaxed) {
+					let mut g = lock.lock().unwrap();
+					g.error = true;
+					cv.notify_all();
+				}
+				break;
+			}
+		}
+	}
+}
+
+enum FetchErr {
+	Cancelled,
+	RangeEnd,
+	Transient,
+}
+
+fn fetch_range_chunk(
+	url: &str,
+	start: u64,
+	end: u64,
+	cancel: &AtomicBool,
+) -> Result<Vec<u8>, FetchErr> {
+	let range = format!("{start}-{end}");
+	let max_len = (end.saturating_sub(start) + 1) as usize;
+	let mut cmd = Command::new("curl");
+	cmd
+		.args([
+			"-sS",
+			"-L",
+			"--fail",
+			"--proto",
+			"=https",
+			"--http1.1",
+			"--max-time",
+			"15",
+			"-r",
+			&range,
+			"--",
+			url,
+		])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.process_group(0);
+
+	let mut child = cmd.spawn().map_err(|_| FetchErr::Transient)?;
+	let stdout = child.stdout.take().ok_or(FetchErr::Transient)?;
+	let stderr = child.stderr.take().ok_or(FetchErr::Transient)?;
+
+	let out_reader = std::thread::spawn(move || {
+		let mut buf = Vec::with_capacity(max_len.min(512 * 1024));
+		let _ = stdout.take(max_len as u64).read_to_end(&mut buf);
+		buf
+	});
+	let err_reader = std::thread::spawn(move || {
+		let mut buf = Vec::with_capacity(256);
+		let _ = stderr.take(512).read_to_end(&mut buf);
+		buf
+	});
+
+	let deadline = Instant::now() + CHUNK_TIMEOUT;
+	let pid = child.id() as libc::pid_t;
+	let status = loop {
+		if cancel.load(Ordering::Relaxed) {
+			unsafe {
+				libc::kill(-pid, libc::SIGKILL);
+			}
+			let _ = child.wait();
+			let _ = out_reader.join();
+			let _ = err_reader.join();
+			return Err(FetchErr::Cancelled);
+		}
+		match child.try_wait() {
+			Ok(Some(st)) if out_reader.is_finished() && err_reader.is_finished() => break st,
+			Ok(Some(_)) | Ok(None) => {}
+			Err(_) => {
+				unsafe {
+					libc::kill(-pid, libc::SIGKILL);
+				}
+				let _ = child.wait();
+				let _ = out_reader.join();
+				let _ = err_reader.join();
+				return Err(FetchErr::Transient);
+			}
+		}
+		if Instant::now() >= deadline {
+			unsafe {
+				libc::kill(-pid, libc::SIGKILL);
+			}
+			let _ = child.wait();
+			let _ = out_reader.join();
+			let _ = err_reader.join();
+			return Err(FetchErr::Transient);
+		}
+		std::thread::sleep(Duration::from_millis(15));
+	};
+
+	let data = out_reader.join().unwrap_or_default();
+	let err_bytes = err_reader.join().unwrap_or_default();
+	if status.success() {
+		Ok(data)
+	} else {
+		let err_str = String::from_utf8_lossy(&err_bytes);
+		if err_str.contains("416") {
+			Err(FetchErr::RangeEnd)
+		} else {
+			Err(FetchErr::Transient)
+		}
+	}
+}

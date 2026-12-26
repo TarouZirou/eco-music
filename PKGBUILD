@@ -9,15 +9,17 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/TarouZirou/eco-music'
 license=('GPL-3.0-or-later')
 depends=(
-  'mpv'
   'yt-dlp'
-  'curl'             # 再生中動画のサムネイル取得用（本体にTLS/HTTPを常駐させないため）
+  'curl'             # 音声チャンク取得・再生中サムネイル取得用
+  'opus'             # インプロセスOpusデコード用（libopus.so.0）
+  'alsa-lib'         # 省メモリPCM音声出力用（libasound.so.2）
   'noto-fonts-cjk'   # 日本語UI表示用フォント（mmap読み込み）
   'hicolor-icon-theme'
 )
 makedepends=('cargo')
 optdepends=(
   'deno: yt-dlpのEJSによる署名解決が必要な場合'
+  'mpv: libopus未使用環境でのフォールバック再生用'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('586217cbf2ce6a4967d541a814322dafd0e637def1229a8e77b557fcab1e375e')
