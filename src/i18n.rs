@@ -177,7 +177,10 @@ static JA: Strings = Strings {
 	ok: "OK",
 	now_placeholder: "音楽リンクまたはローカルパスを入力・貼り付けしてください",
 	status_ready: "準備完了",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "yt-dlp と curl / libopus（または mpv）が必要です。",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "FFmpegが必要です。",
 	status_loading: "読み込み中…",
 	status_fetching_audio: "音声を取得中…",
 	status_starting_player: "プレーヤーを起動中…",
@@ -225,7 +228,10 @@ static EN: Strings = Strings {
 	ok: "OK",
 	now_placeholder: "Paste a music link or local file/folder path",
 	status_ready: "Ready",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "yt-dlp and curl / libopus (or mpv) are required.",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "FFmpeg is required.",
 	status_loading: "Loading…",
 	status_fetching_audio: "Loading audio…",
 	status_starting_player: "Starting player…",
@@ -273,7 +279,10 @@ static ZH_HANS: Strings = Strings {
 	ok: "确定",
 	now_placeholder: "请输入或粘贴音乐链接、本地文件或文件夹路径",
 	status_ready: "就绪",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "需要 yt-dlp 和 curl / libopus（或 mpv）。",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "需要 FFmpeg。",
 	status_loading: "正在加载…",
 	status_fetching_audio: "正在获取音频…",
 	status_starting_player: "正在启动播放器…",
@@ -321,7 +330,10 @@ static ZH_HANT: Strings = Strings {
 	ok: "確定",
 	now_placeholder: "請輸入或貼上音樂連結、本機檔案或資料夾路徑",
 	status_ready: "就緒",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "需要 yt-dlp 與 curl / libopus（或 mpv）。",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "需要 FFmpeg。",
 	status_loading: "載入中…",
 	status_fetching_audio: "正在取得音訊…",
 	status_starting_player: "正在啟動播放器…",
@@ -369,7 +381,10 @@ static KO: Strings = Strings {
 	ok: "확인",
 	now_placeholder: "음악 링크 또는 로컬 파일/폴더 경로를 붙여넣으세요",
 	status_ready: "준비 완료",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "yt-dlp 및 curl / libopus(또는 mpv)가 필요합니다.",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "FFmpeg가 필요합니다.",
 	status_loading: "불러오는 중…",
 	status_fetching_audio: "오디오 가져오는 중…",
 	status_starting_player: "플레이어 시작 중…",
@@ -417,7 +432,10 @@ static ES: Strings = Strings {
 	ok: "Aceptar",
 	now_placeholder: "Pega un enlace de música o ruta de archivo/carpeta local",
 	status_ready: "Listo",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "Se requiere yt-dlp y curl / libopus (o mpv).",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "Se requiere FFmpeg.",
 	status_loading: "Cargando…",
 	status_fetching_audio: "Obteniendo audio…",
 	status_starting_player: "Iniciando reproductor…",
@@ -465,7 +483,10 @@ static RU: Strings = Strings {
 	ok: "OK",
 	now_placeholder: "Вставьте ссылку на музыку или путь к файлу/папке",
 	status_ready: "Готово",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "Требуются yt-dlp и curl / libopus (или mpv).",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "Требуется FFmpeg.",
 	status_loading: "Загрузка…",
 	status_fetching_audio: "Получение аудио…",
 	status_starting_player: "Запуск плеера…",
@@ -513,7 +534,10 @@ static DE: Strings = Strings {
 	ok: "OK",
 	now_placeholder: "Musik-Link oder lokalen Datei-/Ordnerpfad einfügen",
 	status_ready: "Bereit",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "yt-dlp und curl / libopus (oder mpv) erforderlich.",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "FFmpeg erforderlich.",
 	status_loading: "Wird geladen…",
 	status_fetching_audio: "Audio wird geladen…",
 	status_starting_player: "Player wird gestartet…",
@@ -561,7 +585,10 @@ static FR: Strings = Strings {
 	ok: "OK",
 	now_placeholder: "Collez un lien musical ou un chemin local",
 	status_ready: "Prêt",
+	#[cfg(target_os = "linux")]
 	status_missing_tools: "yt-dlp et curl / libopus (ou mpv) sont requis.",
+	#[cfg(not(target_os = "linux"))]
+	status_missing_tools: "FFmpeg est requis.",
 	status_loading: "Chargement…",
 	status_fetching_audio: "Chargement audio…",
 	status_starting_player: "Démarrage du lecteur…",

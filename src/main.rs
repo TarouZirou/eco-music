@@ -1,8 +1,10 @@
-//! Eco Music / Linux エントリポイント。
+//! Eco Music / Desktop エントリポイント。
 //!
 //! `winit` イベントループと `ui::display`（Wayland `wp_viewporter` HiDPI 遅延ダブルバッファ `wl_shm`
-//! / X11 `softbuffer`）、`ui::sw_render`（Pure-Rust CPU ラスタライザ）、`ui::fonts`（`mmap`＋解放）
+//! / X11・macOS・Windows `softbuffer`）、`ui::sw_render`（Pure-Rust CPU ラスタライザ）、`ui::fonts`（`mmap`＋解放）
 //! を疎結合に統合する。
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod ui;
 

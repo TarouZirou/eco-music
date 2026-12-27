@@ -3,9 +3,8 @@
 
 use crate::urls;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::Path;
 
 pub const MAX_BOOKMARKS: usize = 200;
@@ -17,37 +16,9 @@ pub struct Bookmark {
 	pub url: String,
 }
 
-/// 一時ファイルへ書いた後、パーミッション600で置換する原子的保存。
+/// 一時ファイルへ書いた後、原子的に置換する（Unix では 0600）。
 pub fn save(path: &Path, rows: &[Bookmark]) -> io::Result<()> {
-	if let Some(parent) = path.parent() {
-		fs::create_dir_all(parent)?;
-	}
-	let json = serde_json::to_string_pretty(rows)
-		.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-	let (tmp, mut file) = loop {
-		let tmp = path.with_file_name(format!(
-			".eco-bookmarks-{:032x}.tmp",
-			rand::random::<u128>()
-		));
-		match OpenOptions::new()
-			.write(true)
-			.create_new(true)
-			.mode(0o600)
-			.open(&tmp)
-		{
-			Ok(file) => break (tmp, file),
-			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-			Err(e) => return Err(e),
-		}
-	};
-	let result = (|| {
-		file.write_all(json.as_bytes())?;
-		fs::rename(&tmp, path)
-	})();
-	if result.is_err() {
-		let _ = fs::remove_file(&tmp);
-	}
-	result
+	crate::storage::save_json(path, "bookmarks", rows)
 }
 
 /// 読み込みに失敗した場合は空のリストを返す。
@@ -60,8 +31,7 @@ pub fn read(path: &Path) -> Vec<Bookmark> {
 	let Some(rows) = parsed.as_array() else {
 		return Vec::new();
 	};
-	rows
-		.iter()
+	rows.iter()
 		.take(MAX_BOOKMARKS)
 		.filter_map(|row| {
 			let title = row.get("title")?.as_str()?;
@@ -77,11 +47,13 @@ pub fn read(path: &Path) -> Vec<Bookmark> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(unix)]
 	use std::os::unix::fs::{PermissionsExt, symlink};
 
 	#[test]
 	fn concurrent_saves_are_complete_and_leave_no_tempfiles() {
-		let dir = std::env::temp_dir().join(format!("eco-concurrent-{:032x}", rand::random::<u128>()));
+		let dir =
+			std::env::temp_dir().join(format!("eco-concurrent-{:032x}", rand::random::<u128>()));
 		fs::create_dir(&dir).unwrap();
 		let path = dir.join("bookmarks.json");
 		let barrier = std::sync::Barrier::new(8);
@@ -102,6 +74,7 @@ mod tests {
 						let saved = read(path);
 						assert_eq!(saved.len(), MAX_BOOKMARKS);
 						assert!(saved.iter().all(|row| row == &saved[0]));
+						#[cfg(unix)]
 						assert_eq!(
 							fs::metadata(path).unwrap().permissions().mode() & 0o777,
 							0o600
@@ -115,13 +88,17 @@ mod tests {
 	}
 
 	#[test]
-	fn save_ignores_old_temp_symlink_and_cleans_up_failed_rename() {
+	fn save_ignores_old_temp_and_cleans_up_failed_rename() {
 		let dir = std::env::temp_dir().join(format!("eco-temp-{:032x}", rand::random::<u128>()));
 		fs::create_dir(&dir).unwrap();
 		let path = dir.join("bookmarks.json");
 		let victim = dir.join("victim");
 		fs::write(&victim, "untouched").unwrap();
-		symlink(&victim, path.with_extension("tmp")).unwrap();
+		let old_tmp = path.with_extension("tmp");
+		#[cfg(unix)]
+		symlink(&victim, &old_tmp).unwrap();
+		#[cfg(not(unix))]
+		fs::hard_link(&victim, &old_tmp).unwrap();
 		save(&path, &[]).unwrap();
 		assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
 		fs::remove_file(&path).unwrap();
@@ -134,15 +111,18 @@ mod tests {
 	#[test]
 	fn atomic_bookmarks_roundtrip() {
 		let dir = std::env::temp_dir().join(format!("eco-test-{}", std::process::id()));
-		let path = dir.join("a/b.json");
+		let path = dir.join("音楽 リスト").join("登録.json");
 		let rows = vec![Bookmark {
 			title: "日本語タイトル".into(),
 			url: "https://www.youtube.com/playlist?list=PL123".into(),
 		}];
 		save(&path, &rows).unwrap();
 		assert_eq!(read(&path), rows);
-		let perms = fs::metadata(&path).unwrap().permissions();
-		assert_eq!(perms.mode() & 0o777, 0o600);
+		#[cfg(unix)]
+		assert_eq!(
+			fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+			0o600
+		);
 		fs::remove_dir_all(&dir).ok();
 	}
 

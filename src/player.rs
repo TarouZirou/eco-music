@@ -6,13 +6,13 @@
 //! - `path` プロパティを監視して再生中動画のサムネイル取得に連携。
 
 use crate::EcoEvent;
+pub use crate::process::find_executable;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -83,7 +83,7 @@ impl Drop for PlayerHandle {
 fn optional_script_flags() -> &'static Vec<String> {
 	static FLAGS: OnceLock<Vec<String>> = OnceLock::new();
 	FLAGS.get_or_init(|| {
-		let Ok(out) = Command::new("mpv")
+		let Ok(out) = crate::process::tool("mpv")
 			.arg("--list-options")
 			.stdin(Stdio::null())
 			.stderr(Stdio::null())
@@ -166,19 +166,6 @@ pub fn mpv_args(socket: &Path) -> Vec<String> {
 	args
 }
 
-/// PATH上の実行ファイルを探す（shutil.which 相当）。
-pub fn find_executable(name: &str) -> Option<PathBuf> {
-	let path = std::env::var_os("PATH")?;
-	std::env::split_paths(&path)
-		.map(|dir| dir.join(name))
-		.find(|p| {
-			p.is_file()
-				&& std::fs::metadata(p)
-					.map(|m| m.permissions().mode() & 0o111 != 0)
-					.unwrap_or(false)
-		})
-}
-
 /// 必須ツール（mpv と yt-dlp）が両方見つかるか確認する。
 pub fn has_required_tools() -> bool {
 	find_executable("mpv").is_some() && find_executable("yt-dlp").is_some()
@@ -207,7 +194,7 @@ pub fn start(
 	}
 	start_with(
 		move |socket| {
-			Command::new("mpv")
+			crate::process::tool("mpv")
 				.args(mpv_args(socket))
 				.stdin(Stdio::null())
 				.stdout(Stdio::null())
@@ -229,14 +216,8 @@ pub fn start_with<F>(
 where
 	F: FnOnce(&Path) -> std::io::Result<Child> + Send + 'static,
 {
-	let dir = std::env::temp_dir().join(format!(
-		"eco-music-player-{}-{}",
-		std::process::id(),
-		std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.map(|d| d.as_nanos())
-			.unwrap_or(0)
-	));
+	// macOS の長い TMPDIR でも sockaddr_un.sun_path に収まるようにする。
+	let dir = std::env::temp_dir().join(format!("eco-{:016x}", rand::random::<u64>()));
 	if std::fs::create_dir(&dir).is_err() {
 		send_event(
 			&events,
@@ -506,17 +487,23 @@ fn connect_nonblocking(path: &Path) -> std::io::Result<UnixStream> {
 	for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
 		*dst = *src as libc::c_char;
 	}
-	let fd = unsafe {
-		libc::socket(
-			libc::AF_UNIX,
-			libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-			0,
-		)
-	};
+	#[cfg(target_os = "macos")]
+	let flags = libc::SOCK_STREAM;
+	#[cfg(not(target_os = "macos"))]
+	let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+	let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
 	if fd < 0 {
 		return Err(std::io::Error::last_os_error());
 	}
 	let stream = unsafe { UnixStream::from_raw_fd(fd) };
+	#[cfg(target_os = "macos")]
+	{
+		addr.sun_len = std::mem::size_of_val(&addr) as u8;
+		if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		stream.set_nonblocking(true)?;
+	}
 	if unsafe {
 		libc::connect(
 			stream.as_raw_fd(),

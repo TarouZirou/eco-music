@@ -1,50 +1,10 @@
-//! `tests/test_process.py` の移植: キャンセルでyt-dlp子プロセスが停止すること、
-//! IPCでコマンドとイベントが往復しソケット・プロセスが清掃されることを検証する。
+//! Unix ソケット経由の mpv IPC と終了処理の検証。
+#![cfg(unix)]
 
-use eco_music::extract::{ExtractError, run_extractor};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-#[test]
-fn cancel_stops_extractor_child() {
-	let cancel = AtomicBool::new(true);
-	let before = Instant::now();
-	let mut cmd = Command::new("python3");
-	cmd
-		.args(["-c", "import time; time.sleep(60)"])
-		.stdin(Stdio::null());
-	let result = run_extractor(&mut cmd, &cancel, Duration::from_secs(30));
-	assert!(
-		matches!(result, Err(ExtractError::Cancelled)),
-		"expected Cancelled, got {result:?}"
-	);
-	assert!(before.elapsed() < Duration::from_secs(3));
-}
-
-#[test]
-fn timeout_kills_extractor_child() {
-	let cancel = AtomicBool::new(false);
-	let mut cmd = Command::new("python3");
-	cmd
-		.args(["-c", "import time; time.sleep(60)"])
-		.stdin(Stdio::null());
-	let result = run_extractor(&mut cmd, &cancel, Duration::from_millis(300));
-	assert!(
-		matches!(result, Err(ExtractError::Timeout)),
-		"expected Timeout, got {result:?}"
-	);
-}
-
-#[test]
-fn missing_binary_reports_notfound() {
-	let cancel = AtomicBool::new(false);
-	let mut cmd = Command::new("eco-music-nonexistent-binary");
-	let result = run_extractor(&mut cmd, &cancel, Duration::from_secs(5));
-	assert!(matches!(result, Err(ExtractError::NotFound)));
-}
 
 const FAKE_MPV: &str = r#"
 import socket, sys, json

@@ -1,13 +1,16 @@
-//! Eco Music / Linux: UI非依存の中核部品（インプロセスWebM/Opus再生・yt-dlp抽出・ブックマーク・
+//! Eco Music / Desktop: UI非依存の中核部品（インプロセスWebM/Opus再生・yt-dlp抽出・ブックマーク・
 //! フォールバックmpv IPC・サムネイル取得）。認証情報や音声・画像データは永続化しない。
 
 pub mod audio;
 pub mod bookmarks;
 pub mod extract;
 pub mod i18n;
+#[cfg(unix)]
 pub mod player;
+mod process;
 pub mod settings;
 pub mod shuffle;
+mod storage;
 pub mod thumbnail;
 pub mod urls;
 
@@ -28,6 +31,7 @@ pub fn trim_heap() {
 /// バックグラウンドスレッドからUIへ渡すイベント。
 #[derive(Debug)]
 pub enum EcoEvent {
+	#[cfg(unix)]
 	Ready,
 	Mpv(Value),
 	PlayerError(String),

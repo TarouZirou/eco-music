@@ -10,19 +10,35 @@ categories = ["multimedia::audio"]
 
 [dependencies]
 egui = { version = "0.36.1", default-features = false }
-egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
-libc = "0.2.189"
+libloading = "0.8.9"
+memmap2 = "0.9.11"
 rand = "0.10.2"
-raw-window-handle = "0.6.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
 url = "2.5.8"
+zune-core = { version = "0.5.3", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "x86", "neon"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
+raw-window-handle = "0.6.2"
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.15"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
-zune-core = { version = "0.5.3", default-features = false, features = ["std"] }
-zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "x86", "neon"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+cpal = "0.16"
+egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard"] }
+rfd = { version = "0.15", default-features = false }
+softbuffer = { version = "0.4.8", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+command-group = "5.0"
 
 [profile.release]
 opt-level = "s"
