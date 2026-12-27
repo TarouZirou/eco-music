@@ -56,6 +56,77 @@ impl<R: Read> WebmDemuxer<R> {
 		}
 	}
 
+	/// シーク先の途中バイト位置からデコードを再開するための初期化。
+	pub fn with_seek_params(
+		reader: R,
+		timestamp_scale_ns: u64,
+		audio_track_number: Option<u64>,
+	) -> Self {
+		Self {
+			reader,
+			timestamp_scale_ns: if timestamp_scale_ns > 0 {
+				timestamp_scale_ns
+			} else {
+				1_000_000
+			},
+			duration_secs: None,
+			audio_track_number,
+			is_opus: true,
+			cluster_timestamp: 0,
+			pending_frames: Vec::new(),
+			block_buf: Vec::with_capacity(2048),
+		}
+	}
+
+	#[inline]
+	pub fn timestamp_scale_ns(&self) -> u64 {
+		self.timestamp_scale_ns
+	}
+
+	#[inline]
+	pub fn audio_track_number(&self) -> Option<u64> {
+		self.audio_track_number
+	}
+
+	/// 任意バイト位置から次の WebM Cluster (`0x1F 0x43 0xB6 0x75`) 境界へ同期し、
+	/// Cluster のサイズ VINT を読み飛ばして子要素先頭へ合わせる。
+	pub fn sync_to_next_cluster(&mut self) -> io::Result<bool> {
+		const PATTERN: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
+		let mut window = [0u8; 4];
+		let mut filled = 0usize;
+		loop {
+			let Some(b) = read_byte(&mut self.reader)? else {
+				return Ok(false);
+			};
+			if filled < 4 {
+				window[filled] = b;
+				filled += 1;
+			} else {
+				window.rotate_left(1);
+				window[3] = b;
+			}
+			if filled == 4 && window == PATTERN {
+				// Cluster のサイズ VINT を読み飛ばす（不正値ならさらに次の同期点を探す）
+				let Some(first) = read_byte(&mut self.reader)? else {
+					return Ok(false);
+				};
+				if first == 0 {
+					continue;
+				}
+				let size_len = first.leading_zeros() as usize + 1;
+				if size_len > 8 {
+					continue;
+				}
+				for _ in 1..size_len {
+					if read_byte(&mut self.reader)?.is_none() {
+						return Ok(false);
+					}
+				}
+				return Ok(true);
+			}
+		}
+	}
+
 	/// 次の Opus 音声フレームを読み出す。ストリーム終端なら `Ok(None)`。
 	pub fn next_frame(&mut self) -> io::Result<Option<AudioFrame>> {
 		loop {
@@ -517,5 +588,20 @@ mod tests {
 		assert_eq!(f2.data, vec![0xCC, 0xDD, 0xEE]);
 
 		assert!(demux.next_frame().unwrap().is_none());
+	}
+
+	#[test]
+	fn sync_to_next_cluster_recovers_mid_stream() {
+		let mut data = vec![0x99u8; 37]; // arbitrary mid-cluster junk bytes
+		let mut cluster = Vec::new();
+		cluster.extend(elem(&[0xE7], &15000u16.to_be_bytes()));
+		cluster.extend(elem(&[0xA3], &[0x81, 0x00, 0x00, 0x80, 0x11, 0x22]));
+		data.extend(elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+
+		let mut demux = WebmDemuxer::with_seek_params(&data[..], 1_000_000, Some(1));
+		assert!(demux.sync_to_next_cluster().unwrap());
+		let f = demux.next_frame().unwrap().unwrap();
+		assert!((f.timestamp_secs - 15.0).abs() < 1e-6);
+		assert_eq!(f.data, vec![0x11, 0x22]);
 	}
 }

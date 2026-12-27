@@ -23,6 +23,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+enum StatusState {
+	Ready,
+	MissingTools,
+	Loading,
+	FetchingAudio,
+	StartingPlayer,
+	Playing,
+	Buffering,
+	Paused,
+	Stopped,
+	TrackError,
+	Loaded { title: String, count: usize },
+	ErrorNotFound,
+	ErrorCancelled,
+	ErrorTimeout,
+	ErrorInvalidInput,
+	ErrorLoadFailed,
+	Raw(String),
+}
+
 enum PlaybackBackend {
 	Native(AudioEngine),
 	Mpv {
@@ -61,9 +81,10 @@ pub struct EcoMusic {
 	selected: Option<usize>,
 	now: String,
 	now_is_placeholder: bool,
-	status: String,
+	status: StatusState,
 	position: f64,
 	duration: f64,
+	scrub_pos: Option<f64>,
 	thumbnail: Option<egui::TextureHandle>,
 	thumbnail_key: Option<String>,
 	thumb_generation: u64,
@@ -113,12 +134,13 @@ impl EcoMusic {
 			now: tr.now_placeholder.into(),
 			now_is_placeholder: true,
 			status: if tools_ok {
-				tr.status_ready.into()
+				StatusState::Ready
 			} else {
-				tr.status_missing_tools.into()
+				StatusState::MissingTools
 			},
 			position: 0.0,
 			duration: 0.0,
+			scrub_pos: None,
 			thumbnail: None,
 			thumbnail_key: None,
 			thumb_generation: 0,
@@ -135,6 +157,38 @@ impl EcoMusic {
 
 	fn tr(&self) -> &'static Strings {
 		self.lang.strings()
+	}
+
+	/// 現在の選択言語に応じたステータス文字列を動的に生成する（言語切替時に即時100%翻訳）。
+	fn status_text(&self) -> String {
+		let tr = self.tr();
+		match &self.status {
+			StatusState::Ready => tr.status_ready.to_owned(),
+			StatusState::MissingTools => tr.status_missing_tools.to_owned(),
+			StatusState::Loading => tr.status_loading.to_owned(),
+			StatusState::FetchingAudio => tr.status_fetching_audio.to_owned(),
+			StatusState::StartingPlayer => tr.status_starting_player.to_owned(),
+			StatusState::Playing => {
+				if self.use_native_audio {
+					tr.status_playing_native.to_owned()
+				} else {
+					tr.status_playing_mpv.to_owned()
+				}
+			}
+			StatusState::Buffering => tr.status_buffering.to_owned(),
+			StatusState::Paused => tr.status_paused.to_owned(),
+			StatusState::Stopped => tr.status_stopped.to_owned(),
+			StatusState::TrackError => tr.status_track_error.to_owned(),
+			StatusState::Loaded { title, count } => {
+				format!("{title} · {count}{}", tr.tracks_suffix)
+			}
+			StatusState::ErrorNotFound => tr.err_ytdlp_not_found.to_owned(),
+			StatusState::ErrorCancelled => tr.err_cancelled.to_owned(),
+			StatusState::ErrorTimeout => tr.err_timeout.to_owned(),
+			StatusState::ErrorInvalidInput => tr.err_invalid_input.to_owned(),
+			StatusState::ErrorLoadFailed => tr.err_load_failed.to_owned(),
+			StatusState::Raw(s) => s.clone(),
+		}
 	}
 
 	fn persist_settings(&self) {
@@ -180,6 +234,7 @@ impl EcoMusic {
 		}
 		self.playback_active = false;
 		self.paused = false;
+		self.scrub_pos = None;
 		self.clear_thumbnail();
 		self.position = 0.0;
 		self.duration = 0.0;
@@ -234,8 +289,8 @@ impl EcoMusic {
 		}
 		let kind = match urls::classify_input(&self.url) {
 			Ok(k) => k,
-			Err(e) => {
-				self.error_popup = Some(e.0);
+			Err(_) => {
+				self.error_popup = Some(self.tr().err_invalid_input.into());
 				return;
 			}
 		};
@@ -245,7 +300,7 @@ impl EcoMusic {
 		self.busy = true;
 		self.generation += 1;
 		let token = self.generation;
-		self.status = self.tr().status_loading.into();
+		self.status = StatusState::Loading;
 		if let Some(thread) = self.extraction_thread.take() {
 			let _ = thread.join();
 		}
@@ -261,7 +316,16 @@ impl EcoMusic {
 					tracks: loaded.tracks,
 					is_single_track: loaded.is_single_track,
 				},
-				Err(e) => EcoEvent::LoadError(e.to_string()),
+				Err(e) => {
+					let code = match e {
+						extract::ExtractError::NotFound => "__NOT_FOUND__",
+						extract::ExtractError::Cancelled => "__CANCELLED__",
+						extract::ExtractError::Timeout => "__TIMEOUT__",
+						extract::ExtractError::Invalid(_) => "__INVALID__",
+						extract::ExtractError::Failed(_) => "__FAILED__",
+					};
+					EcoEvent::LoadError(code.to_owned())
+				}
 			};
 			if tx.send(event).is_ok() {
 				wake();
@@ -294,26 +358,33 @@ impl EcoMusic {
 		}
 	}
 
-	fn build_order(&self, selected: bool) -> Vec<usize> {
+	/// 再生順 `(queue_indices, start_index)` を組み立てる。
+	/// シャッフル OFF 時は全曲を元の順序で保持し、`start_index = selected` から開始するため
+	/// `n` 番目の次は必ず `n + 1` 番目、前へは `n - 1` 番目へ進む。
+	fn build_queue_order(&self, selected: bool) -> (Vec<usize>, usize) {
+		let selected_index = match (selected, self.selected) {
+			(true, Some(i)) if i < self.tracks.len() => Some(i),
+			_ => None,
+		};
+		if !self.shuffle {
+			return ((0..self.tracks.len()).collect(), selected_index.unwrap_or(0));
+		}
 		let mut rng = rand::rngs::StdRng::seed_from_u64(
 			std::time::SystemTime::now()
 				.duration_since(std::time::UNIX_EPOCH)
 				.map(|d| d.as_nanos() as u64)
 				.unwrap_or(0),
 		);
-		let selected_index = match (selected, self.selected) {
-			(true, Some(i)) if i < self.tracks.len() => Some(i),
-			_ => None,
-		};
-		shuffle::ordered_indices(self.tracks.len(), self.shuffle, selected_index, &mut rng)
+		let order = shuffle::ordered_indices(self.tracks.len(), true, selected_index, &mut rng);
+		(order, 0)
 	}
 
 	fn play_native(&mut self, selected: bool) {
-		let order = self.build_order(selected);
+		let (order, start_index) = self.build_queue_order(selected);
 		if order.is_empty() {
 			return;
 		}
-		let first = &self.tracks[order[0]];
+		let first = &self.tracks[order[start_index]];
 		self.now = first.title.as_ref().to_owned();
 		self.now_is_placeholder = false;
 		let first_key = first.key();
@@ -330,11 +401,12 @@ impl EcoMusic {
 		}
 		if let Some(PlaybackBackend::Native(engine)) = &self.backend {
 			engine.set_volume(self.volume);
-			engine.load_queue(queue, self.repeat);
+			engine.load_queue(queue, start_index, self.repeat);
 		}
 		self.playback_active = true;
 		self.paused = false;
-		self.status = self.tr().status_fetching_audio.into();
+		self.scrub_pos = None;
+		self.status = StatusState::FetchingAudio;
 	}
 
 	fn play_mpv(&mut self, selected: bool) {
@@ -349,7 +421,8 @@ impl EcoMusic {
 			});
 			self.playback_active = true;
 			self.paused = false;
-			self.status = self.tr().status_starting_player.into();
+			self.scrub_pos = None;
+			self.status = StatusState::StartingPlayer;
 			return;
 		}
 		if let Some(PlaybackBackend::Mpv {
@@ -365,7 +438,7 @@ impl EcoMusic {
 	}
 
 	fn start_mpv_queue(&mut self, selected: bool) {
-		let order = self.build_order(selected);
+		let (order, start_index) = self.build_queue_order(selected);
 		if order.is_empty() {
 			return;
 		}
@@ -384,7 +457,7 @@ impl EcoMusic {
 			self.error_popup = Some(format!("{}: {e}", self.tr().err_queue_write_prefix));
 			return;
 		}
-		let first = &self.tracks[order[0]];
+		let first = &self.tracks[order[start_index]];
 		self.now = first.title.as_ref().to_owned();
 		self.now_is_placeholder = false;
 		let first_key = first.key();
@@ -396,6 +469,13 @@ impl EcoMusic {
 		let queue_str = queue_path.to_string_lossy().into_owned();
 		if let Some(PlaybackBackend::Mpv { handle, .. }) = &self.backend {
 			handle.command(&[json!("loadlist"), Value::from(queue_str), json!("replace")]);
+			if start_index > 0 {
+				handle.command(&[
+					json!("set_property"),
+					json!("playlist-pos"),
+					json!(start_index),
+				]);
+			}
 			handle.command(&[json!("set_property"), json!("pause"), json!(false)]);
 			handle.command(&[
 				json!("set_property"),
@@ -406,7 +486,24 @@ impl EcoMusic {
 		}
 		self.playback_active = true;
 		self.paused = false;
-		self.status = self.tr().status_fetching_audio.into();
+		self.scrub_pos = None;
+		self.status = StatusState::FetchingAudio;
+	}
+
+	fn transport_seek(&mut self, target_secs: f64) {
+		let clamped = if self.duration > 0.0 {
+			target_secs.clamp(0.0, (self.duration - 0.5).max(0.0))
+		} else {
+			target_secs.max(0.0)
+		};
+		self.position = clamped;
+		match &self.backend {
+			Some(PlaybackBackend::Native(engine)) => engine.seek(clamped),
+			Some(PlaybackBackend::Mpv { handle, .. }) => {
+				handle.command(&[json!("seek"), json!(clamped), json!("absolute")]);
+			}
+			None => {}
+		}
 	}
 
 	fn apply_mpv_repeat(&self, handle: &PlayerHandle) {
@@ -493,19 +590,11 @@ impl EcoMusic {
 		}
 	}
 
-	fn playing_status(&self) -> &'static str {
-		if self.use_native_audio {
-			self.tr().status_playing_native
-		} else {
-			self.tr().status_playing_mpv
-		}
-	}
-
 	fn save(&mut self) {
 		let url = match urls::normalize_bookmark_url(&self.url) {
 			Ok(u) => u,
-			Err(e) => {
-				self.error_popup = Some(e.0);
+			Err(_) => {
+				self.error_popup = Some(self.tr().err_invalid_input.into());
 				return;
 			}
 		};
@@ -566,22 +655,30 @@ impl EcoMusic {
 				if let Some(selected) = pending {
 					self.start_mpv_queue(selected);
 				} else {
-					self.status = self.tr().status_ready.into();
+					self.status = StatusState::Ready;
 				}
 			}
 			EcoEvent::PlayerError(msg) => {
 				self.backend = None;
 				self.playback_active = false;
 				self.paused = false;
+				self.scrub_pos = None;
 				self.clear_thumbnail();
 				self.position = 0.0;
 				self.duration = 0.0;
-				self.status = msg;
+				self.status = StatusState::Raw(msg);
 			}
 			EcoEvent::LoadError(msg) => {
 				self.busy = false;
 				self.autoplay_after_load = false;
-				self.status = msg;
+				self.status = match msg.as_str() {
+					"__NOT_FOUND__" => StatusState::ErrorNotFound,
+					"__CANCELLED__" => StatusState::ErrorCancelled,
+					"__TIMEOUT__" => StatusState::ErrorTimeout,
+					"__INVALID__" => StatusState::ErrorInvalidInput,
+					"__FAILED__" => StatusState::ErrorLoadFailed,
+					_ => StatusState::Raw(msg),
+				};
 			}
 			EcoEvent::Loaded {
 				token,
@@ -598,7 +695,10 @@ impl EcoMusic {
 				self.loaded_title = title.clone();
 				self.tracks = tracks;
 				self.selected = None;
-				self.status = format!("{title} · {}{}", self.tracks.len(), self.tr().tracks_suffix);
+				self.status = StatusState::Loaded {
+					title,
+					count: self.tracks.len(),
+				};
 				eco_music::trim_heap();
 				if self.autoplay_after_load || is_single_track {
 					self.autoplay_after_load = false;
@@ -667,18 +767,18 @@ impl EcoMusic {
 					}
 					"paused-for-cache" => {
 						if data == Some(&Value::Bool(true)) {
-							self.status = self.tr().status_buffering.into();
+							self.status = StatusState::Buffering;
 						} else {
-							self.status = self.playing_status().into();
+							self.status = StatusState::Playing;
 						}
 					}
 					"pause" => {
 						if data == Some(&Value::Bool(true)) {
 							self.paused = true;
-							self.status = self.tr().status_paused.into();
+							self.status = StatusState::Paused;
 						} else {
 							self.paused = false;
-							self.status = self.playing_status().into();
+							self.status = StatusState::Playing;
 						}
 					}
 					_ => {}
@@ -687,18 +787,19 @@ impl EcoMusic {
 			Some("file-loaded") => {
 				self.playback_active = true;
 				self.paused = false;
-				self.status = self.playing_status().into();
+				self.status = StatusState::Playing;
 			}
 			Some("end-file") if obj.get("reason") == Some(&json!("error")) => {
-				self.status = self.tr().status_track_error.into();
+				self.status = StatusState::TrackError;
 			}
 			Some("idle") => {
 				self.playback_active = false;
 				self.paused = false;
+				self.scrub_pos = None;
 				self.position = 0.0;
 				self.duration = 0.0;
 				self.clear_thumbnail();
-				self.status = self.tr().status_stopped.into();
+				self.status = StatusState::Stopped;
 			}
 			_ => {}
 		}
@@ -744,10 +845,11 @@ impl EcoMusic {
 
 		if stop_clicked {
 			self.stop_player();
-			self.status = self.tr().status_stopped.into();
+			self.status = StatusState::Stopped;
 		}
 		if play_clicked {
-			self.play(false);
+			// リストで曲を選択済みならその曲（n番目）から再生を開始する
+			self.play(self.selected.is_some());
 		}
 		if play_selected {
 			self.play(true);
@@ -934,10 +1036,10 @@ impl EcoMusic {
 						paint_pixel_note_placeholder(ui.painter(), inner);
 					}
 
-					// 右側: 凹 LCD ウィンドウ（曲名・時刻・セグメント進捗バー）
+					// 右側: 凹 LCD ウィンドウ（曲名・時刻・インタラクティブ LED シークバー）
 					let lcd_w = ui.available_width().max(60.0).floor();
 					let line_h = ui.text_style_height(&egui::TextStyle::Body);
-					let lcd_h = thumb_outer.y.max((line_h * 2.0 + 23.0).ceil());
+					let lcd_h = thumb_outer.y.max((line_h * 2.0 + 26.0).ceil());
 					let (lcd_rect, _) =
 						ui.allocate_exact_size(egui::vec2(lcd_w, lcd_h), egui::Sense::hover());
 					let lcd_rect = theme::snap_rect(lcd_rect);
@@ -956,11 +1058,12 @@ impl EcoMusic {
 						)
 						.truncate(),
 					);
+					let shown_pos = self.scrub_pos.unwrap_or(self.position);
 					lcd_ui.add(
 						egui::Label::new(
 							egui::RichText::new(format!(
 								"{} / {}",
-								fmt_clock(self.position),
+								fmt_clock(shown_pos),
 								fmt_clock(self.duration)
 							))
 							.monospace()
@@ -968,12 +1071,17 @@ impl EcoMusic {
 						)
 						.truncate(),
 					);
-					let frac = if self.duration > 0.0 {
-						(self.position / self.duration) as f32
-					} else {
-						0.0
-					};
-					theme::lcd_progress_bar(&mut lcd_ui, frac);
+					let can_seek = self.playback_active && self.backend.is_some();
+					if let Some(target_secs) = theme::lcd_seek_bar(
+						&mut lcd_ui,
+						self.position,
+						self.duration,
+						&mut self.scrub_pos,
+						can_seek,
+						tr.tip_seek,
+					) {
+						self.transport_seek(target_secs);
+					}
 				});
 
 				ui.add_space(4.0);
@@ -983,6 +1091,7 @@ impl EcoMusic {
 				let total_w = ui.available_width().max(80.0).floor();
 				let badge_w = 72.0_f32.min(total_w * 0.3).floor();
 				let main_w = (total_w - badge_w - 4.0).max(40.0).floor();
+				let status_line = self.status_text();
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
 					let (left_rect, _) =
@@ -996,7 +1105,7 @@ impl EcoMusic {
 							.layout(egui::Layout::left_to_right(egui::Align::Center)),
 					);
 					left_ui.set_clip_rect(left_inner);
-					left_ui.add(egui::Label::new(&self.status).truncate());
+					left_ui.add(egui::Label::new(&status_line).truncate());
 
 					let (right_rect, _) =
 						ui.allocate_exact_size(egui::vec2(badge_w, status_h), egui::Sense::hover());
@@ -1065,7 +1174,7 @@ impl EcoMusic {
 					let info = if self.tracks.is_empty() {
 						tr.header_idle.to_owned()
 					} else {
-						format!("{} TRACKS", self.tracks.len())
+						format!("{}{}", self.tracks.len(), tr.tracks_suffix)
 					};
 					ui.add(
 						egui::Label::new(
@@ -1116,16 +1225,8 @@ impl EcoMusic {
 				});
 				if new_lang != self.lang {
 					self.lang = new_lang;
-					let new_tr = self.lang.strings();
 					if self.now_is_placeholder {
-						self.now = new_tr.now_placeholder.into();
-					}
-					if !self.playback_active && !self.busy {
-						self.status = if self.ready {
-							new_tr.status_ready.into()
-						} else {
-							new_tr.status_missing_tools.into()
-						};
+						self.now = self.lang.strings().now_placeholder.into();
 					}
 					self.persist_settings();
 				}
@@ -1413,9 +1514,10 @@ mod tests {
 			selected: None,
 			now: title.clone(),
 			now_is_placeholder: false,
-			status: title,
+			status: StatusState::Raw(title),
 			position: 12.0,
 			duration: 345.0,
+			scrub_pos: None,
 			thumbnail: None,
 			thumbnail_key: None,
 			thumb_generation: 0,
@@ -1588,6 +1690,30 @@ mod tests {
 	}
 
 	#[test]
+	fn language_switch_translates_active_status_immediately() {
+		let mut app = fixture(egui::Context::default(), 3);
+		app.status = StatusState::Playing;
+		app.lang = Lang::Ja;
+		assert!(app.status_text().contains("再生中"));
+		app.lang = Lang::En;
+		assert_eq!(app.status_text(), Lang::En.strings().status_playing_native);
+		assert!(!app.status_text().contains("再生中"));
+		app.lang = Lang::Ru;
+		assert_eq!(app.status_text(), Lang::Ru.strings().status_playing_native);
+	}
+
+	#[test]
+	fn non_shuffle_selection_starts_at_n_and_advances_to_n_plus_1() {
+		let mut app = fixture(egui::Context::default(), 10);
+		app.shuffle = false;
+		app.selected = Some(4);
+		let (order, start_idx) = app.build_queue_order(true);
+		assert_eq!(order, (0..10).collect::<Vec<usize>>());
+		assert_eq!(start_idx, 4);
+		assert_eq!(order[start_idx + 1], 5);
+	}
+
+	#[test]
 	fn save_rejects_unloaded_url_without_changing_bookmarks() {
 		let mut app = fixture(egui::Context::default(), 0);
 		app.url = app.bookmarks[0].url.clone();
@@ -1623,7 +1749,7 @@ mod tests {
 			app.now = "Nimrodel (Medley) - Camel".into();
 			app.position = 185.0;
 			app.duration = 556.0;
-			app.status = app.playing_status().into();
+			app.status = StatusState::Playing;
 
 			let mut renderer = sw_render::SwRenderer::new();
 			let logical = egui::vec2(660.0, 610.0);

@@ -35,8 +35,10 @@ use webm::WebmDemuxer;
 pub enum AudioCommand {
 	LoadQueue {
 		tracks: Vec<Track>,
+		start_index: usize,
 		repeat: RepeatMode,
 	},
+	Seek(f64),
 	Next,
 	Prev,
 	SetRepeat(RepeatMode),
@@ -88,11 +90,22 @@ impl AudioEngine {
 		}
 	}
 
-	pub fn load_queue(&self, tracks: Vec<Track>, repeat: RepeatMode) {
+	pub fn load_queue(&self, tracks: Vec<Track>, start_index: usize, repeat: RepeatMode) {
 		self.cancel_prefetch();
 		self.interrupt_current();
 		if let Some(tx) = &self.cmd_tx {
-			let _ = tx.send(AudioCommand::LoadQueue { tracks, repeat });
+			let _ = tx.send(AudioCommand::LoadQueue {
+				tracks,
+				start_index,
+				repeat,
+			});
+		}
+	}
+
+	pub fn seek(&self, target_secs: f64) {
+		self.interrupt_current();
+		if let Some(tx) = &self.cmd_tx {
+			let _ = tx.send(AudioCommand::Seek(target_secs.max(0.0)));
 		}
 	}
 
@@ -247,11 +260,17 @@ fn engine_loop(
 	let mut playing = false;
 	let mut prefetch: Option<PrefetchState> = None;
 	let mut sink: Option<AudioSink> = None;
+	let mut current_resolved: Option<ResolvedTrack> = None;
+	let mut current_webm_params: Option<(u64, Option<u64>)> = None;
+	let mut pending_seek: Option<f64> = None;
 
 	loop {
 		// キューが空または停止中はデバイスを解放して完全スリープ（0.0% CPU）
 		if !playing || queue.is_empty() {
 			sink = None;
+			current_resolved = None;
+			current_webm_params = None;
+			pending_seek = None;
 			match rx.recv() {
 				Ok(cmd) => {
 					if !apply_command(
@@ -261,6 +280,9 @@ fn engine_loop(
 						&mut repeat,
 						&mut playing,
 						&mut prefetch,
+						&mut current_resolved,
+						&mut current_webm_params,
+						&mut pending_seek,
 						&events,
 						wake.as_ref(),
 						&pause_state,
@@ -283,6 +305,9 @@ fn engine_loop(
 				&mut repeat,
 				&mut playing,
 				&mut prefetch,
+				&mut current_resolved,
+				&mut current_webm_params,
+				&mut pending_seek,
 				&events,
 				wake.as_ref(),
 				&pause_state,
@@ -304,6 +329,9 @@ fn engine_loop(
 				RepeatMode::Off => {
 					playing = false;
 					sink = None;
+					current_resolved = None;
+					current_webm_params = None;
+					pending_seek = None;
 					emit_mpv_event(&events, wake.as_ref(), json!({"event": "idle"}));
 					crate::trim_heap();
 					continue;
@@ -314,138 +342,160 @@ fn engine_loop(
 		track_cancel.store(false, Ordering::SeqCst);
 		let current_track = queue[index].clone();
 		let current_key = current_track.key();
-		emit_mpv_prop(
-			&events,
-			wake.as_ref(),
-			"media-title",
-			json!(&*current_track.title),
-		);
-		if let Some(thumb) = current_track.thumbnail_url() {
-			emit_mpv_prop(
-				&events,
-				wake.as_ref(),
-				"thumbnail-url",
-				json!({"key": &current_key, "url": thumb}),
-			);
-		}
-		emit_mpv_prop(&events, wake.as_ref(), "time-pos", json!(0.0));
-		emit_mpv_prop(&events, wake.as_ref(), "duration", json!(0.0));
+		let seek_secs = pending_seek.take().unwrap_or(0.0);
 
-		// 先行プリロード済みの次曲（URL + 先頭 512 KiB 音声データ）があれば 0ms で再利用する
-		*prefetch_cancel.lock().unwrap() = None;
-		let preloaded = match prefetch.take() {
-			Some(pf) if pf.key == current_key => {
-				while !pf.handle.is_finished() {
-					if track_cancel.load(Ordering::Relaxed) {
-						pf.cancel.store(true, Ordering::SeqCst);
-						break;
-					}
-					std::thread::sleep(Duration::from_millis(15));
+		// 同一トラック内のシークなら解決済みメタデータを即再利用（yt-dlp再実行 0ms）
+		let (resolved, initial_chunk, initial_eof, is_seek_reuse) =
+			if let Some(cached) = current_resolved.as_ref().filter(|r| r.key == current_key) {
+				emit_mpv_prop(&events, wake.as_ref(), "time-pos", json!(seek_secs));
+				(cached.clone(), Vec::new(), false, true)
+			} else {
+				current_webm_params = None;
+				emit_mpv_prop(
+					&events,
+					wake.as_ref(),
+					"media-title",
+					json!(&*current_track.title),
+				);
+				if let Some(thumb) = current_track.thumbnail_url() {
+					emit_mpv_prop(
+						&events,
+						wake.as_ref(),
+						"thumbnail-url",
+						json!({"key": &current_key, "url": thumb}),
+					);
 				}
-				if track_cancel.load(Ordering::Relaxed) {
-					let _ = pf.handle.join();
-					Err("キャンセルされました")
-				} else {
-					match pf.handle.join() {
-						Ok(res) => res,
-						Err(_) => resolver::resolve_track_source(&current_track, &track_cancel)
-							.map(|resolved| PreloadedTrack {
+				emit_mpv_prop(&events, wake.as_ref(), "time-pos", json!(seek_secs));
+				emit_mpv_prop(&events, wake.as_ref(), "duration", json!(0.0));
+
+				// 先行プリロード済みの次曲（URL + 先頭 512 KiB 音声データ）があれば 0ms で再利用する
+				*prefetch_cancel.lock().unwrap() = None;
+				let preloaded = match prefetch.take() {
+					Some(pf) if pf.key == current_key => {
+						while !pf.handle.is_finished() {
+							if track_cancel.load(Ordering::Relaxed) {
+								pf.cancel.store(true, Ordering::SeqCst);
+								break;
+							}
+							std::thread::sleep(Duration::from_millis(15));
+						}
+						if track_cancel.load(Ordering::Relaxed) {
+							let _ = pf.handle.join();
+							Err("キャンセルされました")
+						} else {
+							match pf.handle.join() {
+								Ok(res) => res,
+								Err(_) => resolver::resolve_track_source(&current_track, &track_cancel)
+									.map(|resolved| PreloadedTrack {
+										resolved,
+										initial_chunk: Vec::new(),
+										initial_eof: false,
+									}),
+							}
+						}
+					}
+					Some(pf) => {
+						pf.cancel.store(true, Ordering::SeqCst);
+						let _ = pf.handle.join();
+						resolver::resolve_track_source(&current_track, &track_cancel).map(|resolved| {
+							PreloadedTrack {
 								resolved,
 								initial_chunk: Vec::new(),
 								initial_eof: false,
-							}),
+							}
+						})
 					}
-				}
-			}
-			Some(pf) => {
-				pf.cancel.store(true, Ordering::SeqCst);
-				let _ = pf.handle.join();
-				resolver::resolve_track_source(&current_track, &track_cancel).map(|resolved| {
-					PreloadedTrack {
-						resolved,
-						initial_chunk: Vec::new(),
-						initial_eof: false,
-					}
-				})
-			}
-			None => resolver::resolve_track_source(&current_track, &track_cancel).map(|resolved| {
-				PreloadedTrack {
-					resolved,
-					initial_chunk: Vec::new(),
-					initial_eof: false,
-				}
-			}),
-		};
+					None => resolver::resolve_track_source(&current_track, &track_cancel).map(|resolved| {
+						PreloadedTrack {
+							resolved,
+							initial_chunk: Vec::new(),
+							initial_eof: false,
+						}
+					}),
+				};
 
-		let preloaded = match preloaded {
-			Ok(p) => p,
-			Err(_) if track_cancel.load(Ordering::Relaxed) => continue,
-			Err(_) => {
-				emit_mpv_event(
+				let preloaded = match preloaded {
+					Ok(p) => p,
+					Err(_) if track_cancel.load(Ordering::Relaxed) => continue,
+					Err(_) => {
+						current_resolved = None;
+						emit_mpv_event(
+							&events,
+							wake.as_ref(),
+							json!({"event": "end-file", "reason": "error"}),
+						);
+						if repeat == RepeatMode::One {
+							playing = false;
+							sink = None;
+							emit_mpv_event(&events, wake.as_ref(), json!({"event": "idle"}));
+						} else {
+							index += 1;
+						}
+						continue;
+					}
+				};
+				(
+					preloaded.resolved,
+					preloaded.initial_chunk,
+					preloaded.initial_eof,
+					false,
+				)
+			};
+
+		current_resolved = Some(resolved.clone());
+
+		if !is_seek_reuse {
+			if !resolved.title.is_empty() {
+				emit_mpv_prop(&events, wake.as_ref(), "media-title", json!(&resolved.title));
+			}
+			if let Some(thumb) = &resolved.thumbnail_url {
+				emit_mpv_prop(
 					&events,
 					wake.as_ref(),
-					json!({"event": "end-file", "reason": "error"}),
+					"thumbnail-url",
+					json!({"key": &resolved.key, "url": thumb}),
 				);
-				if repeat == RepeatMode::One {
-					playing = false;
-					sink = None;
-					emit_mpv_event(&events, wake.as_ref(), json!({"event": "idle"}));
-				} else {
-					index += 1;
-				}
-				continue;
 			}
-		};
-
-		let resolved = preloaded.resolved;
-		if !resolved.title.is_empty() {
-			emit_mpv_prop(&events, wake.as_ref(), "media-title", json!(&resolved.title));
-		}
-		if let Some(thumb) = &resolved.thumbnail_url {
-			emit_mpv_prop(
-				&events,
-				wake.as_ref(),
-				"thumbnail-url",
-				json!({"key": &resolved.key, "url": thumb}),
-			);
-		}
-		if let Some(dur) = resolved.duration_secs {
-			emit_mpv_prop(&events, wake.as_ref(), "duration", json!(dur));
+			if let Some(dur) = resolved.duration_secs {
+				emit_mpv_prop(&events, wake.as_ref(), "duration", json!(dur));
+			}
 		}
 
 		// 次曲があれば再生開始と同時に URL 解決＋先頭 512 KiB 音声データのプリロードをバックグラウンド開始
-		let next_idx = match repeat {
-			RepeatMode::One => Some(index),
-			RepeatMode::All => {
-				if index + 1 < queue.len() {
-					Some(index + 1)
-				} else if !queue.is_empty() {
-					Some(0)
-				} else {
-					None
+		if prefetch.is_none() {
+			let next_idx = match repeat {
+				RepeatMode::One => Some(index),
+				RepeatMode::All => {
+					if index + 1 < queue.len() {
+						Some(index + 1)
+					} else if !queue.is_empty() {
+						Some(0)
+					} else {
+						None
+					}
 				}
-			}
-			RepeatMode::Off => {
-				if index + 1 < queue.len() {
-					Some(index + 1)
-				} else {
-					None
+				RepeatMode::Off => {
+					if index + 1 < queue.len() {
+						Some(index + 1)
+					} else {
+						None
+					}
 				}
+			};
+			if let Some(ni) = next_idx {
+				let next_track = queue[ni].clone();
+				let next_key = next_track.key();
+				let pf_cancel = Arc::new(AtomicBool::new(false));
+				*prefetch_cancel.lock().unwrap() = Some(Arc::clone(&pf_cancel));
+				let pf_cancel_w = Arc::clone(&pf_cancel);
+				let handle =
+					std::thread::spawn(move || resolve_and_preload(&next_track, &pf_cancel_w));
+				prefetch = Some(PrefetchState {
+					key: next_key,
+					cancel: pf_cancel,
+					handle,
+				});
 			}
-		};
-		if let Some(ni) = next_idx {
-			let next_track = queue[ni].clone();
-			let next_key = next_track.key();
-			let pf_cancel = Arc::new(AtomicBool::new(false));
-			*prefetch_cancel.lock().unwrap() = Some(Arc::clone(&pf_cancel));
-			let pf_cancel_w = Arc::clone(&pf_cancel);
-			let handle =
-				std::thread::spawn(move || resolve_and_preload(&next_track, &pf_cancel_w));
-			prefetch = Some(PrefetchState {
-				key: next_key,
-				cancel: pf_cancel,
-				handle,
-			});
 		}
 
 		if sink.is_none() {
@@ -464,6 +514,7 @@ fn engine_loop(
 		let outcome = if let Some(local_path) = &resolved.local_path {
 			play_local_file(
 				local_path,
+				seek_secs,
 				active_sink,
 				&events,
 				&wake,
@@ -474,8 +525,10 @@ fn engine_loop(
 		} else if resolved.is_webm_opus {
 			play_webm_opus(
 				&resolved,
-				preloaded.initial_chunk,
-				preloaded.initial_eof,
+				initial_chunk,
+				initial_eof,
+				seek_secs,
+				&mut current_webm_params,
 				active_sink,
 				&events,
 				&wake,
@@ -486,8 +539,9 @@ fn engine_loop(
 		} else {
 			play_ffmpeg_pcm(
 				&resolved,
-				preloaded.initial_chunk,
-				preloaded.initial_eof,
+				initial_chunk,
+				initial_eof,
+				seek_secs,
 				active_sink,
 				&events,
 				&wake,
@@ -501,10 +555,14 @@ fn engine_loop(
 			PlayOutcome::Finished => {
 				if repeat != RepeatMode::One {
 					index += 1;
+					current_resolved = None;
+					current_webm_params = None;
 				}
 			}
 			PlayOutcome::Error => {
 				sink = None;
+				current_resolved = None;
+				current_webm_params = None;
 				emit_mpv_event(
 					&events,
 					wake.as_ref(),
@@ -541,24 +599,47 @@ fn apply_command(
 	repeat: &mut RepeatMode,
 	playing: &mut bool,
 	prefetch: &mut Option<PrefetchState>,
+	current_resolved: &mut Option<ResolvedTrack>,
+	current_webm_params: &mut Option<(u64, Option<u64>)>,
+	pending_seek: &mut Option<f64>,
 	events: &Sender<EcoEvent>,
 	wake: &dyn Fn(),
 	pause_state: &(Mutex<bool>, Condvar),
 ) -> bool {
 	match cmd {
-		AudioCommand::LoadQueue { tracks, repeat: r } => {
+		AudioCommand::LoadQueue {
+			tracks,
+			start_index,
+			repeat: r,
+		} => {
 			if let Some(pf) = prefetch.take() {
 				pf.cancel.store(true, Ordering::SeqCst);
 				let _ = pf.handle.join();
 			}
+			*current_resolved = None;
+			*current_webm_params = None;
+			*pending_seek = None;
 			*queue = tracks;
-			*index = 0;
+			*index = if queue.is_empty() {
+				0
+			} else {
+				start_index.min(queue.len() - 1)
+			};
 			*repeat = r;
 			*playing = !queue.is_empty();
 			*pause_state.0.lock().unwrap() = false;
 			true
 		}
+		AudioCommand::Seek(secs) => {
+			if *playing && !queue.is_empty() {
+				*pending_seek = Some(secs.max(0.0));
+			}
+			true
+		}
 		AudioCommand::Next => {
+			*current_resolved = None;
+			*current_webm_params = None;
+			*pending_seek = None;
 			if !queue.is_empty() {
 				if *index + 1 < queue.len() {
 					*index += 1;
@@ -573,6 +654,9 @@ fn apply_command(
 			true
 		}
 		AudioCommand::Prev => {
+			*current_resolved = None;
+			*current_webm_params = None;
+			*pending_seek = None;
 			if !queue.is_empty() {
 				if *index > 0 {
 					*index -= 1;
@@ -591,6 +675,9 @@ fn apply_command(
 				pf.cancel.store(true, Ordering::SeqCst);
 				let _ = pf.handle.join();
 			}
+			*current_resolved = None;
+			*current_webm_params = None;
+			*pending_seek = None;
 			queue.clear();
 			queue.shrink_to_fit();
 			*index = 0;
@@ -615,6 +702,8 @@ fn play_webm_opus(
 	track: &ResolvedTrack,
 	initial_chunk: Vec<u8>,
 	initial_eof: bool,
+	seek_secs: f64,
+	webm_params: &mut Option<(u64, Option<u64>)>,
 	sink: &mut AudioSink,
 	events: &Sender<EcoEvent>,
 	wake: &Arc<dyn Fn() + Send + Sync>,
@@ -625,6 +714,69 @@ fn play_webm_opus(
 	let Some(mut decoder) = OpusDecoder::new() else {
 		return PlayOutcome::Error;
 	};
+	// 途中シーク: HTTP Range 推定オフセット＋WebM Cluster 同期（最大2回補正）で高速シーク
+	if seek_secs > 0.5
+		&& let (Some(dur), Some(clen)) = (track.duration_secs, track.content_length)
+		&& dur > 1.0
+		&& clen > 65_536
+	{
+		let (ts_scale, audio_trk) = webm_params.unwrap_or((1_000_000, Some(1)));
+		let mut frac = (seek_secs / dur).clamp(0.0, 0.992);
+		for attempt in 0..2 {
+			if cancel.load(Ordering::Relaxed) {
+				return PlayOutcome::Interrupted;
+			}
+			let est_offset = ((frac * clen as f64) as u64).saturating_sub(32 * 1024);
+			let ev_cb = events.clone();
+			let wake_cb = Arc::clone(wake);
+			let stream = ChunkedHttpsStream::start_at_offset(
+				track.stream_url.clone(),
+				track.user_agent.clone(),
+				track.ip_family,
+				track.content_length,
+				est_offset,
+				Arc::clone(cancel),
+				Some(Box::new(move |buffering| {
+					emit_mpv_prop(&ev_cb, wake_cb.as_ref(), "paused-for-cache", json!(buffering));
+				})),
+			);
+			let mut demux = WebmDemuxer::with_seek_params(stream, ts_scale, audio_trk);
+			if !matches!(demux.sync_to_next_cluster(), Ok(true)) {
+				break;
+			}
+			match demux.next_frame() {
+				Ok(Some(first)) => {
+					// VBR 偏りで目標より 3 秒以上先に飛んだ場合のみ 1 回だけ手前へ補正
+					if attempt == 0 && first.timestamp_secs > seek_secs + 3.0 && est_offset > 0 {
+						let ratio = (seek_secs / first.timestamp_secs).clamp(0.0, 0.95);
+						frac = (frac * ratio * 0.90).max(0.0);
+						continue;
+					}
+					return decode_webm_loop(
+						demux,
+						Some(first),
+						seek_secs,
+						&mut decoder,
+						sink,
+						true,
+						webm_params,
+						events,
+						wake,
+						cancel,
+						pause_state,
+						volume,
+					);
+				}
+				Ok(None) | Err(_) => {
+					if cancel.load(Ordering::Relaxed) {
+						return PlayOutcome::Interrupted;
+					}
+					break;
+				}
+			}
+		}
+	}
+
 	let ev_cb = events.clone();
 	let wake_cb = Arc::clone(wake);
 	let stream = ChunkedHttpsStream::start_with_prefix(
@@ -639,11 +791,15 @@ fn play_webm_opus(
 			emit_mpv_prop(&ev_cb, wake_cb.as_ref(), "paused-for-cache", json!(buffering));
 		})),
 	);
-	decode_webm_reader(
-		stream,
+	let demux = WebmDemuxer::new(stream);
+	decode_webm_loop(
+		demux,
+		None,
+		seek_secs,
 		&mut decoder,
 		sink,
 		track.duration_secs.is_some(),
+		webm_params,
 		events,
 		wake,
 		cancel,
@@ -653,18 +809,20 @@ fn play_webm_opus(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_webm_reader<R: Read>(
-	reader: R,
+fn decode_webm_loop<R: Read>(
+	mut demux: WebmDemuxer<R>,
+	mut prefetched_first: Option<webm::AudioFrame>,
+	min_timestamp_secs: f64,
 	decoder: &mut OpusDecoder,
 	sink: &mut AudioSink,
 	mut duration_reported: bool,
+	webm_params: &mut Option<(u64, Option<u64>)>,
 	events: &Sender<EcoEvent>,
 	wake: &Arc<dyn Fn() + Send + Sync>,
 	cancel: &Arc<AtomicBool>,
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
 ) -> PlayOutcome {
-	let mut demux = WebmDemuxer::new(reader);
 	let mut pcm = vec![0i16; MAX_FRAME_SAMPLES * OPUS_CHANNELS as usize];
 	let mut started = false;
 	let mut last_sec: Option<u64> = None;
@@ -677,13 +835,26 @@ fn decode_webm_reader<R: Read>(
 			return PlayOutcome::Interrupted;
 		}
 
-		match demux.next_frame() {
+		let next_res = if let Some(f) = prefetched_first.take() {
+			Ok(Some(f))
+		} else {
+			demux.next_frame()
+		};
+
+		match next_res {
 			Ok(Some(frame)) => {
+				if webm_params.is_none() {
+					*webm_params = Some((demux.timestamp_scale_ns(), demux.audio_track_number()));
+				}
 				if !duration_reported
 					&& let Some(dur) = demux.duration_secs
 				{
 					duration_reported = true;
 					emit_mpv_prop(events, wake.as_ref(), "duration", json!(dur));
+				}
+				// シーク目標時刻より前のフレームはデコードせず高速スキップ
+				if min_timestamp_secs > 0.5 && frame.timestamp_secs + 0.04 < min_timestamp_secs {
+					continue;
 				}
 				let Some(samples) = decoder.decode(&frame.data, &mut pcm) else {
 					continue;
@@ -751,9 +922,11 @@ fn wait_if_paused(
 	false
 }
 
-/// ローカル音声ファイル再生（WebM/Opus はインプロセス直読み、その他 MP3/FLAC/OGG/M4A/WAV 等は単発 `ffmpeg`）。
+/// ローカル音声ファイル再生（先頭 WebM/Opus は直読み、シーク・MP3/FLAC/OGG/M4A/WAV 等は単発 `ffmpeg`）。
+#[allow(clippy::too_many_arguments)]
 fn play_local_file(
 	path: &Path,
+	seek_secs: f64,
 	sink: &mut AudioSink,
 	events: &Sender<EcoEvent>,
 	wake: &Arc<dyn Fn() + Send + Sync>,
@@ -761,19 +934,24 @@ fn play_local_file(
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
 ) -> PlayOutcome {
-	// .webm ファイルかつ libopus 利用可能なら外部プロセス無しで直接再生を試みる
-	if path
-		.extension()
-		.and_then(|e| e.to_str())
-		.is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+	// .webm ファイルかつ先頭再生なら外部プロセス無しで直接再生を試みる
+	if seek_secs <= 0.1
+		&& path
+			.extension()
+			.and_then(|e| e.to_str())
+			.is_some_and(|e| e.eq_ignore_ascii_case("webm"))
 		&& let Ok(file) = File::open(path)
 		&& let Some(mut decoder) = OpusDecoder::new()
 	{
-		let out = decode_webm_reader(
-			BufReader::with_capacity(64 * 1024, file),
+		let mut dummy_params = None;
+		let out = decode_webm_loop(
+			WebmDemuxer::new(BufReader::with_capacity(64 * 1024, file)),
+			None,
+			0.0,
 			&mut decoder,
 			sink,
 			false,
+			&mut dummy_params,
 			events,
 			wake,
 			cancel,
@@ -789,8 +967,12 @@ fn play_local_file(
 		return PlayOutcome::Error;
 	}
 	let mut cmd = Command::new("ffmpeg");
+	cmd.args(["-v", "error", "-nostdin"]);
+	if seek_secs > 0.1 {
+		cmd.args(["-ss", &format!("{seek_secs:.3}")]);
+	}
 	cmd
-		.args(["-v", "error", "-nostdin", "-i"])
+		.arg("-i")
 		.arg(path)
 		.args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
 		.stdin(Stdio::null())
@@ -808,7 +990,16 @@ fn play_local_file(
 		let _ = child.wait();
 		return PlayOutcome::Error;
 	};
-	let outcome = pump_pcm_stdout(stdout, sink, events, wake, cancel, pause_state, volume);
+	let outcome = pump_pcm_stdout(
+		stdout,
+		seek_secs,
+		sink,
+		events,
+		wake,
+		cancel,
+		pause_state,
+		volume,
+	);
 	unsafe {
 		libc::kill(-pid, libc::SIGKILL);
 	}
@@ -822,6 +1013,7 @@ fn play_ffmpeg_pcm(
 	track: &ResolvedTrack,
 	initial_chunk: Vec<u8>,
 	initial_eof: bool,
+	seek_secs: f64,
 	sink: &mut AudioSink,
 	events: &Sender<EcoEvent>,
 	wake: &Arc<dyn Fn() + Send + Sync>,
@@ -833,11 +1025,12 @@ fn play_ffmpeg_pcm(
 		return PlayOutcome::Error;
 	}
 	let mut cmd = Command::new("ffmpeg");
+	cmd.args(["-v", "error", "-nostdin", "-i", "pipe:0"]);
+	if seek_secs > 0.1 {
+		cmd.args(["-ss", &format!("{seek_secs:.3}")]);
+	}
 	cmd
-		.args([
-			"-v", "error", "-nostdin", "-i", "pipe:0", "-vn", "-f", "s16le", "-ac", "2", "-ar",
-			"48000", "pipe:1",
-		])
+		.args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
@@ -887,7 +1080,16 @@ fn play_ffmpeg_pcm(
 		drop(stream);
 	});
 
-	let outcome = pump_pcm_stdout(stdout, sink, events, wake, cancel, pause_state, volume);
+	let outcome = pump_pcm_stdout(
+		stdout,
+		seek_secs,
+		sink,
+		events,
+		wake,
+		cancel,
+		pause_state,
+		volume,
+	);
 
 	feeder_cancel.store(true, Ordering::SeqCst);
 	unsafe {
@@ -898,8 +1100,10 @@ fn play_ffmpeg_pcm(
 	outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_pcm_stdout<R: Read>(
 	mut stdout: R,
+	base_secs: f64,
 	sink: &mut AudioSink,
 	events: &Sender<EcoEvent>,
 	wake: &Arc<dyn Fn() + Send + Sync>,
@@ -957,7 +1161,7 @@ fn pump_pcm_stdout<R: Read>(
 			break;
 		}
 		total_frames += frames as u64;
-		let sec = total_frames / 48_000;
+		let sec = (base_secs + total_frames as f64 / 48_000.0).max(0.0) as u64;
 		if last_sec != Some(sec) {
 			last_sec = Some(sec);
 			emit_mpv_prop(events, wake.as_ref(), "time-pos", json!(sec as f64));

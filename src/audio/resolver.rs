@@ -101,17 +101,262 @@ pub fn resolve_track_source(
 				cancel,
 			)
 		}
-		TrackSource::SearchQuery(query) => {
-			let target = format!("ytsearch1:{query}");
-			resolve_via_ytdlp(
-				track.key(),
-				&target,
-				track.title.as_ref(),
-				track.thumbnail_url(),
-				cancel,
-			)
+		TrackSource::SearchQuery {
+			artist,
+			title,
+			expected_duration_secs,
+		} => resolve_search_match(
+			track.key(),
+			artist,
+			title,
+			*expected_duration_secs,
+			track.title.as_ref(),
+			track.thumbnail_url(),
+			cancel,
+		),
+	}
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SearchCandidate {
+	#[serde(default)]
+	id: String,
+	#[serde(default)]
+	title: String,
+	#[serde(default)]
+	channel: String,
+	#[serde(default)]
+	uploader: String,
+	#[serde(default)]
+	dur: f64,
+}
+
+/// Spotify / Apple Music 等の `(artist, title, expected_duration_secs)` に最も一致する
+/// YouTube 動画候補を上位 6 件からスコアリング選定し、別曲・ライブ映像の誤再生を防ぐ。
+fn resolve_search_match(
+	key: String,
+	artist: &str,
+	title: &str,
+	expected_duration_secs: Option<u32>,
+	display_title: &str,
+	fallback_thumb: Option<String>,
+	cancel: &AtomicBool,
+) -> Result<ResolvedTrack, &'static str> {
+	let query = if artist.is_empty() {
+		title.to_owned()
+	} else {
+		format!("{artist} - {title}")
+	};
+	let search_spec = format!("ytsearch6:{query}");
+	let candidates = fetch_search_candidates(&search_spec, cancel);
+	if cancel.load(Ordering::Relaxed) {
+		return Err("キャンセルされました");
+	}
+	if let Some(best_id) = pick_best_search_candidate(&candidates, artist, title, expected_duration_secs)
+	{
+		let watch_url = format!("https://www.youtube.com/watch?v={best_id}");
+		return resolve_via_ytdlp(key, &watch_url, display_title, fallback_thumb, cancel);
+	}
+	let fallback_spec = format!("ytsearch1:{query}");
+	resolve_via_ytdlp(key, &fallback_spec, display_title, fallback_thumb, cancel)
+}
+
+fn fetch_search_candidates(search_spec: &str, cancel: &AtomicBool) -> Vec<SearchCandidate> {
+	let mut cmd = Command::new("yt-dlp");
+	cmd
+		.args([
+			"--ignore-config",
+			"--flat-playlist",
+			"--no-warnings",
+			"--socket-timeout",
+			"12",
+			"--print",
+			r#"{"id":%(id|"")j,"title":%(title|"")j,"channel":%(channel|"")j,"uploader":%(uploader|"")j,"dur":%(duration|0)j}"#,
+			"--",
+			search_spec,
+		])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.process_group(0);
+	let Ok(mut child) = cmd.spawn() else {
+		return Vec::new();
+	};
+	let Some(mut stdout) = child.stdout.take() else {
+		let _ = child.kill();
+		let _ = child.wait();
+		return Vec::new();
+	};
+	let reader = std::thread::spawn(move || {
+		let mut buf = Vec::with_capacity(4096);
+		let _ = stdout.read_to_end(&mut buf);
+		buf
+	});
+	let deadline = Instant::now() + Duration::from_secs(15);
+	let pid = child.id() as libc::pid_t;
+	loop {
+		if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+			unsafe {
+				libc::kill(-pid, libc::SIGKILL);
+			}
+			let _ = child.wait();
+			let _ = reader.join();
+			return Vec::new();
+		}
+		match child.try_wait() {
+			Ok(Some(_)) if reader.is_finished() => break,
+			Ok(Some(_)) | Ok(None) => {}
+			Err(_) => {
+				unsafe {
+					libc::kill(-pid, libc::SIGKILL);
+				}
+				let _ = child.wait();
+				let _ = reader.join();
+				return Vec::new();
+			}
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	let raw = reader.join().unwrap_or_default();
+	let text = String::from_utf8_lossy(&raw);
+	text.lines()
+		.filter_map(|line| serde_json::from_str::<SearchCandidate>(line.trim()).ok())
+		.filter(|c| urls::is_track_id(&c.id))
+		.collect()
+}
+
+fn tokenize_words(s: &str) -> Vec<String> {
+	let mut words = Vec::new();
+	let mut cur = String::new();
+	for ch in s.chars() {
+		if ch.is_alphanumeric() {
+			for lc in ch.to_lowercase() {
+				cur.push(lc);
+			}
+		} else if !cur.is_empty() {
+			words.push(std::mem::take(&mut cur));
 		}
 	}
+	if !cur.is_empty() {
+		words.push(cur);
+	}
+	words
+}
+
+/// 候補動画群から `(artist, title, expected_duration_secs)` に最も忠実な動画 ID を選ぶ。
+fn pick_best_search_candidate(
+	candidates: &[SearchCandidate],
+	artist: &str,
+	title: &str,
+	expected_duration_secs: Option<u32>,
+) -> Option<String> {
+	if candidates.is_empty() {
+		return None;
+	}
+	// 括弧内のリマスター表記等を除いた中核タイトル語も抽出
+	let core_title = title
+		.split(['(', '[', '—', '–'])
+		.next()
+		.unwrap_or(title)
+		.split(" - ")
+		.next()
+		.unwrap_or(title);
+	let title_words = tokenize_words(core_title);
+	let artist_words = tokenize_words(artist);
+	let req_lower = title.to_lowercase();
+
+	const UNWANTED: [&str; 10] = [
+		"live",
+		"cover",
+		"remix",
+		"karaoke",
+		"nightcore",
+		"slowed",
+		"reaction",
+		"tutorial",
+		"lesson",
+		"concert",
+	];
+
+	let mut best: Option<(i32, &str)> = None;
+	for (rank, cand) in candidates.iter().enumerate() {
+		let cand_title_lower = cand.title.to_lowercase();
+		let cand_title_words = tokenize_words(&cand.title);
+		let cand_chan_lower = format!("{} {}", cand.channel, cand.uploader).to_lowercase();
+		let cand_chan_words = tokenize_words(&cand_chan_lower);
+
+		let mut score: i32 = 12 - (rank as i32 * 2);
+
+		// 1. 曲名の一致度（別曲誤爆を防ぐ最重要項目）
+		if !title_words.is_empty() {
+			let matched = title_words
+				.iter()
+				.filter(|w| {
+					cand_title_words.contains(w) || cand_title_lower.contains(w.as_str())
+				})
+				.count();
+			let ratio = matched as f64 / title_words.len() as f64;
+			if ratio >= 0.99 {
+				score += 50;
+			} else if ratio >= 0.6 {
+				score += (ratio * 35.0) as i32;
+			} else if ratio == 0.0 {
+				score -= 80;
+			} else {
+				score -= 35;
+			}
+		}
+
+		// 2. アーティスト名の一致＋公式 Topic チャンネル優遇
+		if !artist_words.is_empty() {
+			let in_chan = artist_words
+				.iter()
+				.filter(|w| cand_chan_words.contains(w) || cand_chan_lower.contains(w.as_str()))
+				.count();
+			let in_title = artist_words
+				.iter()
+				.filter(|w| cand_title_words.contains(w) || cand_title_lower.contains(w.as_str()))
+				.count();
+			if in_chan > 0 {
+				score += 25;
+				if cand_chan_lower.contains("topic") {
+					score += 15;
+				}
+			} else if in_title > 0 {
+				score += 15;
+			}
+		}
+
+		// 3. 再生時間の一致度（Spotify / Apple Music の長さと大幅乖離するライブ・メドレーを排除）
+		if let Some(exp) = expected_duration_secs
+			&& cand.dur > 5.0
+		{
+			let exp_f = exp as f64;
+			let diff = (cand.dur - exp_f).abs();
+			let ratio = cand.dur / exp_f;
+			if diff <= 6.0 {
+				score += 40;
+			} else if diff <= 18.0 {
+				score += 25;
+			} else if diff <= 40.0 && (0.8..=1.25).contains(&ratio) {
+				score += 10;
+			} else if diff > 90.0 || !(0.6..=1.55).contains(&ratio) {
+				score -= 45;
+			}
+		}
+
+		// 4. 元曲名に含まれない Live / Cover / Remix 等を減点
+		for bad in UNWANTED {
+			if !req_lower.contains(bad) && cand_title_words.iter().any(|w| w == bad) {
+				score -= 28;
+			}
+		}
+
+		if best.is_none_or(|(s, _)| score > s) {
+			best = Some((score, cand.id.as_str()));
+		}
+	}
+	best.map(|(_, id)| id.to_owned())
 }
 
 /// ローカル音声ファイルの再生時間を `ffprobe` があれば軽量に取得する（失敗時は `None`）。
@@ -310,5 +555,36 @@ mod tests {
 		assert_eq!(detect_ip_family(v4), IpFamily::V4);
 		assert_eq!(parse_clen_from_url("https://example.com/audio"), None);
 		assert_eq!(detect_ip_family("https://example.com/audio"), IpFamily::Any);
+	}
+
+	#[test]
+	fn search_scorer_picks_exact_track_over_wrong_live_concert() {
+		let cands = vec![
+			SearchCandidate {
+				id: "aaaaaaaaaaa".into(),
+				title: "Steve Reich - Music for 18 Musicians (Live Concert)".into(),
+				channel: "Concert Hall".into(),
+				uploader: "Concert Hall".into(),
+				dur: 3600.0,
+			},
+			SearchCandidate {
+				id: "bbbbbbbbbbb".into(),
+				title: "Four Organs".into(),
+				channel: "Steve Reich - Topic".into(),
+				uploader: "Steve Reich - Topic".into(),
+				dur: 953.0,
+			},
+			SearchCandidate {
+				id: "ccccccccccc".into(),
+				title: "Steve Reich Four Organs Live Cover".into(),
+				channel: "Random Channel".into(),
+				uploader: "Random Channel".into(),
+				dur: 1050.0,
+			},
+		];
+		assert_eq!(
+			pick_best_search_candidate(&cands, "Steve Reich", "Four Organs", Some(955)).as_deref(),
+			Some("bbbbbbbbbbb")
+		);
 	}
 }

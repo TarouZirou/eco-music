@@ -232,11 +232,62 @@ pub fn bevel_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
 	response
 }
 
-/// クラシック LCD セグメント進捗バー（幅いっぱい、高さ 9px）。
-pub fn lcd_progress_bar(ui: &mut Ui, fraction: f32) {
+/// クラシック LCD セグメント・インタラクティブシークバー（幅いっぱい、高さ 12px）。
+/// クリック／ドラッグで再生位置（秒）を指定でき、確定時に `Some(target_secs)` を返す。
+pub fn lcd_seek_bar(
+	ui: &mut Ui,
+	position: f64,
+	duration: f64,
+	scrub_pos: &mut Option<f64>,
+	can_seek: bool,
+	tooltip: &str,
+) -> Option<f64> {
 	let width = ui.available_width().max(24.0).floor();
-	let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+	let sense = if can_seek && duration > 0.5 {
+		Sense::click_and_drag()
+	} else {
+		Sense::hover()
+	};
+	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 12.0), sense);
 	let r = snap_rect(rect);
+	let inner_x0 = r.min.x + 2.0;
+	let inner_x1 = (r.max.x - 2.0).max(inner_x0 + 1.0);
+	let inner_y0 = r.min.y + 2.0;
+	let inner_y1 = r.max.y - 2.0;
+	let inner_w = (inner_x1 - inner_x0).max(1.0);
+
+	let mut committed_seek = None;
+	let pointer_secs = response.interact_pointer_pos().or_else(|| response.hover_pos()).map(|pos| {
+		let f = ((pos.x - inner_x0) / inner_w).clamp(0.0, 1.0) as f64;
+		f * duration.max(0.0)
+	});
+
+	if can_seek && duration > 0.5 {
+		if response.dragged() {
+			if let Some(secs) = pointer_secs {
+				*scrub_pos = Some(secs);
+			}
+		} else if response.drag_stopped() {
+			if let Some(secs) = scrub_pos.take().or(pointer_secs) {
+				committed_seek = Some(secs.clamp(0.0, (duration - 0.5).max(0.0)));
+			}
+		} else if response.clicked() {
+			*scrub_pos = None;
+			if let Some(secs) = pointer_secs {
+				committed_seek = Some(secs.clamp(0.0, (duration - 0.5).max(0.0)));
+			}
+		}
+	} else {
+		*scrub_pos = None;
+	}
+
+	let display_pos = scrub_pos.unwrap_or(position);
+	let fraction = if duration > 0.0 {
+		(display_pos / duration).clamp(0.0, 1.0) as f32
+	} else {
+		0.0
+	};
+
 	let p = ui.painter();
 	// 1px 凹フレーム
 	fill_px(p, r.min.x, r.min.y, r.max.x, r.max.y, palette::LCD_BG);
@@ -245,15 +296,11 @@ pub fn lcd_progress_bar(ui: &mut Ui, fraction: f32) {
 	fill_px(p, r.min.x, r.max.y - 1.0, r.max.x, r.max.y, palette::LCD_DIM);
 	fill_px(p, r.max.x - 1.0, r.min.y, r.max.x, r.max.y, palette::LCD_DIM);
 
-	let inner_x0 = r.min.x + 2.0;
-	let inner_y0 = r.min.y + 2.0;
-	let inner_y1 = r.max.y - 2.0;
-	let inner_w = (r.max.x - 2.0 - inner_x0).max(0.0);
-	let fill_w = (inner_w * fraction.clamp(0.0, 1.0)).floor();
+	let fill_w = (inner_w * fraction).floor();
 	// 4px セグメント＋1px 隙間（クラシック LED メーター風）
 	let mut x = inner_x0;
-	while x + 1.0 < inner_x0 + inner_w {
-		let seg_x1 = (x + 4.0).min(inner_x0 + inner_w);
+	while x + 1.0 < inner_x1 {
+		let seg_x1 = (x + 4.0).min(inner_x1);
 		let color = if x < inner_x0 + fill_w {
 			palette::LCD_GREEN
 		} else {
@@ -262,6 +309,27 @@ pub fn lcd_progress_bar(ui: &mut Ui, fraction: f32) {
 		fill_px(p, x, inner_y0, seg_x1, inner_y1, color);
 		x += 5.0;
 	}
+
+	// シーク可能時は現在位置（またはドラッグ位置）に明るい 3px ツマミマーカーを表示
+	if can_seek && duration > 0.5 {
+		let knob_x = (inner_x0 + fill_w).clamp(inner_x0 + 1.0, inner_x1 - 2.0).floor();
+		fill_px(
+			p,
+			knob_x - 1.0,
+			r.min.y + 1.0,
+			knob_x + 2.0,
+			r.max.y - 1.0,
+			palette::LCD_TEXT,
+		);
+		if let Some(secs) = pointer_secs
+			&& (response.hovered() || response.dragged())
+		{
+			let t = secs.max(0.0) as u64;
+			response.on_hover_text(format!("{}:{:02} · {tooltip}", t / 60, t % 60));
+		}
+	}
+
+	committed_seek
 }
 
 /// トランスポート・モード切替・音量用のベクタ／ピクセル記号アイコン。

@@ -155,6 +155,12 @@ pub struct Strings {
 	pub tip_volume: &'static str,
 	pub tip_mute: &'static str,
 	pub tip_language: &'static str,
+	pub tip_seek: &'static str,
+	pub err_invalid_input: &'static str,
+	pub err_ytdlp_not_found: &'static str,
+	pub err_cancelled: &'static str,
+	pub err_timeout: &'static str,
+	pub err_load_failed: &'static str,
 }
 
 static JA: Strings = Strings {
@@ -197,6 +203,12 @@ static JA: Strings = Strings {
 	tip_volume: "音量",
 	tip_mute: "ミュート切替",
 	tip_language: "表示言語",
+	tip_seek: "クリック／ドラッグで再生位置を移動",
+	err_invalid_input: "有効な音楽URL（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）またはローカルパスを入力してください",
+	err_ytdlp_not_found: "yt-dlp が見つかりません。依存パッケージを導入してください。",
+	err_cancelled: "取得を中止しました",
+	err_timeout: "取得がタイムアウトしました",
+	err_load_failed: "音源・リストを取得できませんでした。公開設定や通信を確認してください。",
 };
 
 static EN: Strings = Strings {
@@ -239,6 +251,12 @@ static EN: Strings = Strings {
 	tip_volume: "Volume",
 	tip_mute: "Toggle mute",
 	tip_language: "Language",
+	tip_seek: "Click or drag to seek",
+	err_invalid_input: "Enter a valid music URL (YouTube / Spotify / Apple Music / SoundCloud / Bandcamp) or local path.",
+	err_ytdlp_not_found: "yt-dlp not found. Please install the required dependencies.",
+	err_cancelled: "Loading cancelled",
+	err_timeout: "Loading timed out",
+	err_load_failed: "Failed to load source. Check visibility, network, or yt-dlp updates.",
 };
 
 static ZH_HANS: Strings = Strings {
@@ -281,6 +299,12 @@ static ZH_HANS: Strings = Strings {
 	tip_volume: "音量",
 	tip_mute: "静音切换",
 	tip_language: "语言",
+	tip_seek: "点击或拖动以跳转播放进度",
+	err_invalid_input: "请输入有效的音乐链接（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）或本地路径。",
+	err_ytdlp_not_found: "未找到 yt-dlp，请先安装依赖软件。",
+	err_cancelled: "已取消加载",
+	err_timeout: "加载超时",
+	err_load_failed: "无法加载列表或音频源，请检查网络或公开权限。",
 };
 
 static ZH_HANT: Strings = Strings {
@@ -323,6 +347,12 @@ static ZH_HANT: Strings = Strings {
 	tip_volume: "音量",
 	tip_mute: "靜音切換",
 	tip_language: "語言",
+	tip_seek: "點擊或拖曳以調整播放進度",
+	err_invalid_input: "請輸入有效的音樂連結（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）或本機路徑。",
+	err_ytdlp_not_found: "找不到 yt-dlp，請先安裝相依套件。",
+	err_cancelled: "已取消載入",
+	err_timeout: "載入逾時",
+	err_load_failed: "無法載入清單或音訊來源，請檢查網路與公開設定。",
 };
 
 static KO: Strings = Strings {
@@ -365,6 +395,12 @@ static KO: Strings = Strings {
 	tip_volume: "볼륨",
 	tip_mute: "음소거 전환",
 	tip_language: "언어",
+	tip_seek: "클릭 또는 드래그하여 재생 위치 이동",
+	err_invalid_input: "유효한 음악 URL(YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 등) 또는 로컬 경로를 입력하세요.",
+	err_ytdlp_not_found: "yt-dlp를 찾을 수 없습니다. 필수 패키지를 설치하세요.",
+	err_cancelled: "불러오기가 취소되었습니다",
+	err_timeout: "불러오기 시간이 초과되었습니다",
+	err_load_failed: "목록 또는 음원을 불러오지 못했습니다. 네트워크와 공개 설정을 확인하세요.",
 };
 
 static ES: Strings = Strings {
@@ -407,6 +443,12 @@ static ES: Strings = Strings {
 	tip_volume: "Volumen",
 	tip_mute: "Silenciar",
 	tip_language: "Idioma",
+	tip_seek: "Haz clic o arrastra para buscar",
+	err_invalid_input: "Introduce una URL de música válida (YouTube / Spotify / Apple Music / SoundCloud / Bandcamp) o ruta local.",
+	err_ytdlp_not_found: "No se encontró yt-dlp. Instala las dependencias requeridas.",
+	err_cancelled: "Carga cancelada",
+	err_timeout: "Tiempo de carga agotado",
+	err_load_failed: "No se pudo cargar la fuente. Revisa la red o la visibilidad.",
 };
 
 static RU: Strings = Strings {
@@ -449,6 +491,12 @@ static RU: Strings = Strings {
 	tip_volume: "Громкость",
 	tip_mute: "Выключить звук",
 	tip_language: "Язык",
+	tip_seek: "Нажмите или перетащите для перемотки",
+	err_invalid_input: "Введите корректную ссылку (YouTube / Spotify / Apple Music / SoundCloud / Bandcamp) или локальный путь.",
+	err_ytdlp_not_found: "yt-dlp не найден. Установите необходимые зависимости.",
+	err_cancelled: "Загрузка отменена",
+	err_timeout: "Превышено время ожидания загрузки",
+	err_load_failed: "Не удалось загрузить источник. Проверьте сеть и доступность.",
 };
 
 static DE: Strings = Strings {
@@ -491,6 +539,12 @@ static DE: Strings = Strings {
 	tip_volume: "Lautstärke",
 	tip_mute: "Stummschalten",
 	tip_language: "Sprache",
+	tip_seek: "Klicken oder ziehen zum Spulen",
+	err_invalid_input: "Gültige Musik-URL (YouTube / Spotify / Apple Music / SoundCloud / Bandcamp) oder lokalen Pfad eingeben.",
+	err_ytdlp_not_found: "yt-dlp nicht gefunden. Bitte Abhängigkeiten installieren.",
+	err_cancelled: "Laden abgebrochen",
+	err_timeout: "Zeitüberschreitung beim Laden",
+	err_load_failed: "Quelle konnte nicht geladen werden. Netzwerk und Sichtbarkeit prüfen.",
 };
 
 static FR: Strings = Strings {
@@ -533,6 +587,12 @@ static FR: Strings = Strings {
 	tip_volume: "Volume",
 	tip_mute: "Muet",
 	tip_language: "Langue",
+	tip_seek: "Cliquez ou glissez pour avancer/reculer",
+	err_invalid_input: "Saisissez une URL musicale valide (YouTube / Spotify / Apple Music / SoundCloud / Bandcamp) ou un chemin local.",
+	err_ytdlp_not_found: "yt-dlp introuvable. Veuillez installer les dépendances requises.",
+	err_cancelled: "Chargement annulé",
+	err_timeout: "Délai de chargement dépassé",
+	err_load_failed: "Impossible de charger la source. Vérifiez le réseau ou la visibilité.",
 };
 
 #[cfg(test)]

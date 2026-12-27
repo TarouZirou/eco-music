@@ -1,4 +1,21 @@
-# 検証記録 — Eco Music 0.4.0
+# 検証記録 — Eco Music 0.4.1
+
+## 0.4.1 不具合修正・機能追加と実機検証記録
+
+- **Spotify 100 曲上限の解消と別曲誤再生の修正（`src/extract.rs`, `src/audio/resolver.rs`）**:
+  - 公開 Embed から匿名トークンを取得し、`api-partner.spotify.com/pathfinder/v2/query` (`fetchPlaylist`, 300 曲/ページ) で 100 曲を超える巨大プレイリストも全件取得するよう改修。実プレイリスト `https://open.spotify.com/playlist/6U7YflqS9WyaJse5H7dyee` で全 810 曲の取得と実再生を確認（曲ごとの再生時間・個別アルバムアートも取得）。
+  - Spotify / Apple Music の検索解決を盲目的な `ytsearch1:... audio` から `ytsearch6:` の上位 6 候補スコアリング（曲名語一致・アーティスト名・Topic チャンネル・再生時間近接・未指定 Live/Cover/Remix 減点）へ刷新し、「Four Organs」が別曲ライブ映像へ誤爆する問題を解消。
+- **n 番目選択時の次曲順序バグを修正（`src/shuffle.rs`, `src/audio/mod.rs`, `src/ui/mod.rs`）**:
+  - シャッフル OFF 時に `[n, 0, 1, ...]` となって 1 曲目へ飛んでいた不具合を修正し、`start_index = n` で元の順序を保持するよう変更（`n` 番目の次は必ず `n + 1` 番目、前へは `n - 1` 番目）。
+- **インタラクティブシークバーと高速シーク実装（`src/ui/theme.rs`, `src/ui/mod.rs`, `src/audio/{webm,stream,mod}.rs`）**:
+  - LCD 進捗バーをクリック＆ドラッグ対応のシークバーへ刷新（ホバー時の移動先時刻プレビュー＋マーカー表示）。
+  - WebM/Opus は HTTP Range 推定オフセット＋WebM Cluster (`0x1F 0x43 0xB6 0x75`) 境界同期で `yt-dlp` 再実行なし高速シーク、ローカル音声・ffmpeg・mpv もシーク対応。
+- **多言語翻訳の完全適用（`src/i18n.rs`, `src/ui/mod.rs`）**:
+  - 静的 `String` ステータスを動的 `StatusState` 列挙型へ刷新し、再生中・一時停止中・読み込み中・エラー表示・ヘッダ曲数を含め言語切替時に 100% 即時翻訳されるよう修正。
+- **実機ライブ検証**:
+  - `https://open.spotify.com/playlist/6U7YflqS9WyaJse5H7dyee` で全 810 曲取得＋PID 一致 PipeWire 音声出力（PSS 18.5 MiB）を確認。
+  - `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
+  - `cargo test --release --locked --offline`: **57 件通過**。
 
 ## 0.4.0 大型機能追加と実機検証記録
 

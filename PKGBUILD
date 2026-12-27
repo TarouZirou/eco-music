@@ -2,7 +2,7 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='YouTube / Spotify / Apple Music / SoundCloud / Bandcamp・ローカル音声対応の超省メモリ・多言語レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')
@@ -26,7 +26,7 @@ optdepends=(
 )
 options=('!debug')  # Cargo.tomlのstrip=trueによりバイナリはstrip済み
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('af4ce2a12e10fc48b1c3595c1fca0c4b85149db5d48aa302b3c6c0bdd6d2c038')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"

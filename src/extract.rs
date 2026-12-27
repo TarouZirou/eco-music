@@ -47,12 +47,16 @@ impl fmt::Display for ExtractError {
 
 impl std::error::Error for ExtractError {}
 
-/// 音源の種別（YouTube固定長ID / 汎用HTTPS URL / 検索クエリ / ローカルファイル）。
+/// 音源の種別（YouTube固定長ID / 汎用HTTPS URL / 構造化検索クエリ / ローカルファイル）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackSource {
 	YouTube([u8; 11]),
 	RemoteUrl(Box<str>),
-	SearchQuery(Box<str>),
+	SearchQuery {
+		artist: Box<str>,
+		title: Box<str>,
+		expected_duration_secs: Option<u32>,
+	},
 	LocalFile(Box<Path>),
 }
 
@@ -103,13 +107,19 @@ impl Track {
 	}
 
 	pub fn from_search_query(
-		query: impl Into<Box<str>>,
-		title: impl Into<Box<str>>,
+		artist: impl Into<Box<str>>,
+		track_title: impl Into<Box<str>>,
+		display_title: impl Into<Box<str>>,
+		expected_duration_secs: Option<u32>,
 		thumbnail: Option<Box<str>>,
 	) -> Self {
 		Self {
-			title: title.into(),
-			source: TrackSource::SearchQuery(query.into()),
+			title: display_title.into(),
+			source: TrackSource::SearchQuery {
+				artist: artist.into(),
+				title: track_title.into(),
+				expected_duration_secs,
+			},
 			thumbnail,
 		}
 	}
@@ -131,7 +141,7 @@ impl Track {
 		match &self.source {
 			TrackSource::YouTube(id) => format!("yt:{}", std::str::from_utf8(id).unwrap_or("")),
 			TrackSource::RemoteUrl(u) => format!("url:{u}"),
-			TrackSource::SearchQuery(q) => format!("q:{q}"),
+			TrackSource::SearchQuery { artist, title, .. } => format!("q:{artist}::{title}"),
 			TrackSource::LocalFile(p) => format!("file:{}", p.to_string_lossy()),
 		}
 	}
@@ -155,7 +165,13 @@ impl Track {
 				)
 			}
 			TrackSource::RemoteUrl(u) => u.as_ref().to_owned(),
-			TrackSource::SearchQuery(q) => format!("ytdl://ytsearch1:{q}"),
+			TrackSource::SearchQuery { artist, title, .. } => {
+				if artist.is_empty() {
+					format!("ytdl://ytsearch1:{title}")
+				} else {
+					format!("ytdl://ytsearch1:{artist} - {title}")
+				}
+			}
 			TrackSource::LocalFile(p) => p.to_string_lossy().into_owned(),
 		}
 	}
@@ -512,7 +528,13 @@ fn fetch_public_html(url: &str, cancel: &AtomicBool) -> Result<String, ExtractEr
 	run_extractor(&mut cmd, cancel, Duration::from_secs(20))
 }
 
-/// Spotify Embed ページの `__NEXT_DATA__` から曲・アルバム・プレイリストを抽出する（APIキー不要）。
+const SPOTIFY_PATHFINDER_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+const SPOTIFY_FETCH_PLAYLIST_HASH: &str =
+	"73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d";
+const SPOTIFY_PAGE_LIMIT: usize = 300;
+
+/// Spotify 公開 Embed から匿名トークンを取得し、プレイリストは Pathfinder GraphQL で
+/// 100 曲上限を超えて全件ページネーション取得する（失敗時は Embed 100 件へフォールバック）。
 fn load_spotify(
 	kind: SpotifyKind,
 	id: &str,
@@ -526,14 +548,191 @@ fn load_spotify(
 	};
 	let embed_url = format!("https://open.spotify.com/embed/{k}/{id}");
 	let html = fetch_public_html(&embed_url, cancel)?;
-	parse_spotify_embed_html(&html, kind == SpotifyKind::Track, canonical_url)
+	let next_json = extract_spotify_next_data(&html)?;
+
+	if kind == SpotifyKind::Playlist
+		&& let Some(token) = next_json
+			.pointer("/props/pageProps/state/settings/session/accessToken")
+			.and_then(|v| v.as_str())
+			.filter(|s| !s.is_empty())
+		&& let Ok(full) =
+			load_spotify_playlist_paginated(id, token, canonical_url.clone(), cancel)
+	{
+		return Ok(full);
+	}
+
+	parse_spotify_next_data(&next_json, kind == SpotifyKind::Track, canonical_url)
 }
 
-pub fn parse_spotify_embed_html(
-	html: &str,
-	is_single: bool,
+fn post_spotify_pathfinder(
+	token: &str,
+	body: &str,
+	cancel: &AtomicBool,
+) -> Result<String, ExtractError> {
+	let auth = format!("Authorization: Bearer {token}");
+	let mut cmd = Command::new("curl");
+	cmd.args([
+		"-sSL",
+		"--fail",
+		"--proto",
+		"=https",
+		"--max-time",
+		"15",
+		"-A",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"-H",
+		&auth,
+		"-H",
+		"Content-Type: application/json",
+		"-X",
+		"POST",
+		"--data",
+		body,
+		"--",
+		SPOTIFY_PATHFINDER_URL,
+	]);
+	run_extractor(&mut cmd, cancel, Duration::from_secs(20))
+}
+
+fn load_spotify_playlist_paginated(
+	id: &str,
+	token: &str,
 	canonical_url: String,
+	cancel: &AtomicBool,
 ) -> Result<LoadedSource, ExtractError> {
+	let mut offset = 0usize;
+	let mut title: Option<String> = None;
+	let mut tracks = Vec::new();
+	let mut total_count: Option<usize> = None;
+
+	loop {
+		if cancel.load(Ordering::Relaxed) {
+			return Err(ExtractError::Cancelled);
+		}
+		let payload = serde_json::json!({
+			"variables": {
+				"uri": format!("spotify:playlist:{id}"),
+				"offset": offset,
+				"limit": SPOTIFY_PAGE_LIMIT,
+				"enableWatchFeedEntrypoint": false
+			},
+			"operationName": "fetchPlaylist",
+			"extensions": {
+				"persistedQuery": {
+					"version": 1,
+					"sha256Hash": SPOTIFY_FETCH_PLAYLIST_HASH
+				}
+			}
+		})
+		.to_string();
+		let raw = post_spotify_pathfinder(token, &payload, cancel)?;
+		let page: serde_json::Value = serde_json::from_str(&raw)
+			.map_err(|_| ExtractError::Failed("Spotify プレイリストの応答解析に失敗しました。"))?;
+		let Some(pl) = page.pointer("/data/playlistV2") else {
+			return Err(ExtractError::Failed(
+				"Spotify プレイリストの全件取得に対応していません。",
+			));
+		};
+		if title.is_none()
+			&& let Some(n) = pl
+				.get("name")
+				.and_then(|v| v.as_str())
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
+		{
+			title = Some(n.to_owned());
+		}
+		let Some(content) = pl.get("content") else {
+			break;
+		};
+		if total_count.is_none()
+			&& let Some(tc) = content.get("totalCount").and_then(|v| v.as_u64())
+		{
+			total_count = Some(tc as usize);
+			tracks.reserve((tc as usize).min(10_000));
+		}
+		let Some(items) = content.get("items").and_then(|v| v.as_array()) else {
+			break;
+		};
+		let page_len = items.len();
+		for entry in items {
+			parse_spotify_pathfinder_item(entry, &mut tracks);
+		}
+		offset += page_len;
+		if page_len == 0 || total_count.is_some_and(|tc| offset >= tc) {
+			break;
+		}
+	}
+
+	if tracks.is_empty() {
+		return Err(ExtractError::Failed(
+			"Spotify から再生可能な曲を取得できませんでした。",
+		));
+	}
+	tracks.shrink_to_fit();
+	Ok(LoadedSource {
+		title: title.unwrap_or_else(|| "Spotify Playlist".to_owned()),
+		canonical_url,
+		is_single_track: false,
+		tracks,
+	})
+}
+
+pub fn parse_spotify_pathfinder_item(entry: &serde_json::Value, out: &mut Vec<Track>) {
+	let Some(data) = entry.pointer("/itemV2/data") else {
+		return;
+	};
+	let Some(t_name) = data
+		.get("name")
+		.and_then(|v| v.as_str())
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+	else {
+		return;
+	};
+	if is_unavailable_title(t_name) {
+		return;
+	}
+	let artists: Vec<&str> = data
+		.pointer("/artists/items")
+		.and_then(|v| v.as_array())
+		.map(|arr| {
+			arr.iter()
+				.filter_map(|a| {
+					a.pointer("/profile/name")
+						.and_then(|n| n.as_str())
+						.map(str::trim)
+						.filter(|s| !s.is_empty())
+				})
+				.collect()
+		})
+		.unwrap_or_default();
+	let artist = artists.join(", ");
+	let duration_secs = data
+		.pointer("/trackDuration/totalMilliseconds")
+		.and_then(|v| v.as_u64())
+		.map(|ms| ((ms + 500) / 1000) as u32)
+		.filter(|&s| s > 0);
+	let cover = data
+		.pointer("/albumOfTrack/coverArt/sources/0/url")
+		.and_then(|v| v.as_str())
+		.filter(|u| urls::is_safe_https_url(u))
+		.map(|u| u.to_owned().into_boxed_str());
+	let display = if artist.is_empty() {
+		t_name.to_owned()
+	} else {
+		format!("{artist} - {t_name}")
+	};
+	out.push(Track::from_search_query(
+		artist,
+		t_name,
+		display,
+		duration_secs,
+		cover,
+	));
+}
+
+fn extract_spotify_next_data(html: &str) -> Result<serde_json::Value, ExtractError> {
 	let marker = r#"<script id="__NEXT_DATA__""#;
 	let start = html
 		.find(marker)
@@ -547,9 +746,24 @@ pub fn parse_spotify_embed_html(
 		.ok_or(ExtractError::Failed(
 			"Spotify の公開メタデータを解析できませんでした。",
 		))?;
-	let root: serde_json::Value = serde_json::from_str(&html[start..end]).map_err(|_| {
-		ExtractError::Failed("Spotify の公開メタデータ JSON が不正です。")
-	})?;
+	serde_json::from_str(&html[start..end])
+		.map_err(|_| ExtractError::Failed("Spotify の公開メタデータ JSON が不正です。"))
+}
+
+pub fn parse_spotify_embed_html(
+	html: &str,
+	is_single: bool,
+	canonical_url: String,
+) -> Result<LoadedSource, ExtractError> {
+	let root = extract_spotify_next_data(html)?;
+	parse_spotify_next_data(&root, is_single, canonical_url)
+}
+
+fn parse_spotify_next_data(
+	root: &serde_json::Value,
+	is_single: bool,
+	canonical_url: String,
+) -> Result<LoadedSource, ExtractError> {
 	let entity = root
 		.pointer("/props/pageProps/state/data/entity")
 		.ok_or(ExtractError::Failed(
@@ -579,7 +793,7 @@ pub fn parse_spotify_embed_html(
 				.and_then(|v| v.as_str())
 				.map(str::trim)
 				.unwrap_or("");
-			if t_name.is_empty() {
+			if t_name.is_empty() || is_unavailable_title(t_name) {
 				continue;
 			}
 			let artist = item
@@ -587,13 +801,23 @@ pub fn parse_spotify_embed_html(
 				.and_then(|v| v.as_str())
 				.map(str::trim)
 				.unwrap_or("");
+			let duration_secs = item
+				.get("duration")
+				.and_then(|v| v.as_u64())
+				.map(|ms| ((ms + 500) / 1000) as u32)
+				.filter(|&s| s > 0);
 			let display = if artist.is_empty() {
 				t_name.to_owned()
 			} else {
 				format!("{artist} - {t_name}")
 			};
-			let query = format!("{display} audio");
-			tracks.push(Track::from_search_query(query, display, cover.clone()));
+			tracks.push(Track::from_search_query(
+				artist,
+				t_name,
+				display,
+				duration_secs,
+				cover.clone(),
+			));
 		}
 	} else {
 		// 単曲（entity.type == "track"）
@@ -606,13 +830,24 @@ pub fn parse_spotify_embed_html(
 					.collect()
 			})
 			.unwrap_or_default();
-		let display = if artists.is_empty() {
+		let artist = artists.join(", ");
+		let duration_secs = entity
+			.get("duration")
+			.and_then(|v| v.as_u64())
+			.map(|ms| ((ms + 500) / 1000) as u32)
+			.filter(|&s| s > 0);
+		let display = if artist.is_empty() {
 			title.clone()
 		} else {
-			format!("{} - {title}", artists.join(", "))
+			format!("{artist} - {title}")
 		};
-		let query = format!("{display} audio");
-		tracks.push(Track::from_search_query(query, display, cover));
+		tracks.push(Track::from_search_query(
+			artist,
+			title.clone(),
+			display,
+			duration_secs,
+			cover,
+		));
 	}
 
 	if tracks.is_empty() {
@@ -714,34 +949,52 @@ pub fn parse_apple_music_html(
 						continue;
 					}
 				}
-				let artist = extract_ld_artist(item).or_else(|| album_artist.clone());
+				let artist = extract_ld_artist(item)
+					.or_else(|| album_artist.clone())
+					.unwrap_or_default();
+				let dur_secs = item
+					.get("duration")
+					.and_then(|v| v.as_str())
+					.and_then(parse_iso8601_duration_secs);
 				let thumb = item
 					.pointer("/audio/thumbnailUrl")
 					.and_then(|v| v.as_str())
 					.filter(|u| urls::is_safe_https_url(u))
 					.map(|u| u.to_owned().into_boxed_str())
 					.or_else(|| album_cover.clone());
-				let display = match artist {
-					Some(a) if !a.is_empty() => format!("{a} - {t_name}"),
-					_ => t_name.to_owned(),
+				let display = if artist.is_empty() {
+					t_name.to_owned()
+				} else {
+					format!("{artist} - {t_name}")
 				};
 				tracks.push(Track::from_search_query(
-					format!("{display} audio"),
+					artist,
+					t_name,
 					display,
+					dur_secs,
 					thumb,
 				));
 			}
 		} else if matches!(ty, "MusicRecording" | "MusicComposition")
 			&& let Some(n) = name
 		{
-			let artist = extract_ld_artist(&val).or_else(|| album_artist.clone());
-			let display = match artist {
-				Some(a) if !a.is_empty() => format!("{a} - {n}"),
-				_ => n.to_owned(),
+			let artist = extract_ld_artist(&val)
+				.or_else(|| album_artist.clone())
+				.unwrap_or_default();
+			let dur_secs = val
+				.get("duration")
+				.and_then(|v| v.as_str())
+				.and_then(parse_iso8601_duration_secs);
+			let display = if artist.is_empty() {
+				n.to_owned()
+			} else {
+				format!("{artist} - {n}")
 			};
 			tracks.push(Track::from_search_query(
-				format!("{display} audio"),
+				artist,
+				n,
 				display,
+				dur_secs,
 				album_cover.clone(),
 			));
 		}
@@ -750,15 +1003,13 @@ pub fn parse_apple_music_html(
 	if tracks.is_empty()
 		&& let Some(t) = album_title.clone()
 	{
-		let display = match album_artist {
-			Some(a) if !a.is_empty() => format!("{a} - {t}"),
-			_ => t,
+		let artist = album_artist.unwrap_or_default();
+		let display = if artist.is_empty() {
+			t.clone()
+		} else {
+			format!("{artist} - {t}")
 		};
-		tracks.push(Track::from_search_query(
-			format!("{display} audio"),
-			display,
-			album_cover,
-		));
+		tracks.push(Track::from_search_query(artist, t, display, None, album_cover));
 	}
 
 	if tracks.is_empty() {
@@ -773,6 +1024,39 @@ pub fn parse_apple_music_html(
 		is_single_track: is_single || tracks.len() == 1,
 		tracks,
 	})
+}
+
+/// ISO-8601 長さ文字列（例: `PT1M4S`, `PT1H2M30S`）を秒へ変換する。
+fn parse_iso8601_duration_secs(raw: &str) -> Option<u32> {
+	let s = raw.trim().strip_prefix("PT")?;
+	let mut total = 0u32;
+	let mut num = 0u32;
+	let mut any = false;
+	for ch in s.chars() {
+		if let Some(d) = ch.to_digit(10) {
+			num = num.saturating_mul(10).saturating_add(d);
+		} else {
+			match ch {
+				'H' => {
+					total = total.saturating_add(num.saturating_mul(3600));
+					num = 0;
+					any = true;
+				}
+				'M' => {
+					total = total.saturating_add(num.saturating_mul(60));
+					num = 0;
+					any = true;
+				}
+				'S' => {
+					total = total.saturating_add(num);
+					num = 0;
+					any = true;
+				}
+				_ => return None,
+			}
+		}
+	}
+	(any && total > 0).then_some(total)
 }
 
 fn extract_ld_artist(val: &serde_json::Value) -> Option<String> {

@@ -70,6 +70,55 @@ impl ChunkedHttpsStream {
 		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
 	) -> Self {
 		let initial_offset = prefix.len() as u64;
+		Self::start_inner(
+			url,
+			user_agent,
+			ip_family,
+			content_length,
+			prefix,
+			initial_offset,
+			prefix_eof,
+			cancel,
+			on_buffering,
+		)
+	}
+
+	/// 任意のバイトオフセットから HTTP Range 取得を開始する（シーク用）。
+	#[allow(clippy::too_many_arguments)]
+	pub fn start_at_offset(
+		url: String,
+		user_agent: Option<String>,
+		ip_family: IpFamily,
+		content_length: Option<u64>,
+		start_offset: u64,
+		cancel: Arc<AtomicBool>,
+		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
+	) -> Self {
+		Self::start_inner(
+			url,
+			user_agent,
+			ip_family,
+			content_length,
+			Vec::new(),
+			start_offset,
+			false,
+			cancel,
+			on_buffering,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn start_inner(
+		url: String,
+		user_agent: Option<String>,
+		ip_family: IpFamily,
+		content_length: Option<u64>,
+		prefix: Vec<u8>,
+		initial_offset: u64,
+		prefix_eof: bool,
+		cancel: Arc<AtomicBool>,
+		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
+	) -> Self {
 		let already_eof =
 			prefix_eof || content_length.is_some_and(|total| initial_offset >= total);
 		let mut deque = VecDeque::with_capacity(prefix.len().max(512 * 1024));

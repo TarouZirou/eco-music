@@ -22,7 +22,8 @@ pub fn promote_to_front<T: PartialEq>(tracks: &mut Vec<T>, chosen: &T) {
 }
 
 /// 要素本体を複製せず、インデックス列だけで再生順（置換順列）を組み立てる。
-/// `selected` が指定されていれば、そのインデックスを先頭へ移動する。
+/// - シャッフル ON 時: ランダム置換し、`selected` があれば先頭へ移動する。
+/// - シャッフル OFF 時: `selected` (`n`) があれば `n, n+1, n+2, ..., len-1, 0, ..., n-1` の順に並べる。
 pub fn ordered_indices(
 	len: usize,
 	shuffle: bool,
@@ -33,12 +34,14 @@ pub fn ordered_indices(
 	if shuffle {
 		use rand::seq::SliceRandom;
 		indices.shuffle(rng);
-	}
-	if let Some(sel) = selected.filter(|&i| i < len)
-		&& let Some(pos) = indices.iter().position(|&i| i == sel)
-	{
-		indices.remove(pos);
-		indices.insert(0, sel);
+		if let Some(sel) = selected.filter(|&i| i < len)
+			&& let Some(pos) = indices.iter().position(|&i| i == sel)
+		{
+			indices.remove(pos);
+			indices.insert(0, sel);
+		}
+	} else if let Some(sel) = selected.filter(|&i| i < len) {
+		indices.rotate_left(sel);
 	}
 	indices
 }
@@ -95,5 +98,11 @@ mod tests {
 		let mut sorted = out;
 		sorted.sort();
 		assert_eq!(sorted, (0..100).collect::<Vec<usize>>());
+	}
+
+	#[test]
+	fn ordered_indices_without_shuffle_advances_n_to_n_plus_1() {
+		let out = ordered_indices(6, false, Some(3), &mut StdRng::seed_from_u64(1));
+		assert_eq!(out, vec![3, 4, 5, 0, 1, 2]);
 	}
 }
