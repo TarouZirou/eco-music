@@ -361,10 +361,29 @@ struct CompactLine {
 	th: Option<String>,
 }
 
-/// 任意の音楽リンク（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）
-/// またはローカルファイル・フォルダから先頭 `PAGE_SIZE`（100）件を読み込む。
+/// 任意の音楽リンク（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）、
+/// ローカルファイル・フォルダ、または集合論理演算式 `(A) | (B)`, `(A) & (B)` 等から先頭 `PAGE_SIZE`（100）件を読み込む。
 pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, ExtractError> {
-	let kind = urls::classify_input(value).map_err(ExtractError::Invalid)?;
+	let expr = crate::expr::parse_expr(value).map_err(ExtractError::Invalid)?;
+	if !expr.is_compound()
+		&& let crate::expr::SetExpr::Atom { kind, .. } = expr
+	{
+		return load_single_kind(kind, cancel);
+	}
+	let canonical_url = expr.canonical();
+	let (title, all_tracks) = eval_set_expr(&expr, cancel)?;
+	let (tracks, next_cursor, total_hint) = split_initial_page(all_tracks);
+	Ok(LoadedSource {
+		title,
+		canonical_url,
+		tracks,
+		is_single_track: false,
+		next_cursor,
+		total_hint,
+	})
+}
+
+fn load_single_kind(kind: InputKind, cancel: &AtomicBool) -> Result<LoadedSource, ExtractError> {
 	let canonical_url = kind.canonical();
 	match kind {
 		InputKind::LocalPath(path) => load_local_path(&path, canonical_url),
@@ -390,6 +409,62 @@ pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, Ext
 		InputKind::RemoteAudio {
 			likely_single, ..
 		} => load_remote_ytdlp_first_page(&canonical_url, likely_single, cancel),
+	}
+}
+
+/// 集合演算の各オペランド向けに全ページの曲一覧を読み込む。
+fn load_all_tracks_for_kind(
+	kind: InputKind,
+	cancel: &AtomicBool,
+) -> Result<(String, Vec<Track>), ExtractError> {
+	let loaded = load_single_kind(kind, cancel)?;
+	let title = loaded.title;
+	let mut all = loaded.tracks;
+	let mut cursor = loaded.next_cursor;
+	while let Some(c) = cursor {
+		if cancel.load(Ordering::Relaxed) {
+			return Err(ExtractError::Cancelled);
+		}
+		let page = load_next_page(c, cancel)?;
+		all.extend(page.tracks);
+		cursor = page.next_cursor;
+	}
+	Ok((title, all))
+}
+
+fn eval_set_expr(
+	expr: &crate::expr::SetExpr,
+	cancel: &AtomicBool,
+) -> Result<(String, Vec<Track>), ExtractError> {
+	use crate::expr::{self, SetExpr};
+	if cancel.load(Ordering::Relaxed) {
+		return Err(ExtractError::Cancelled);
+	}
+	match expr {
+		SetExpr::Atom { kind, .. } => load_all_tracks_for_kind(kind.clone(), cancel),
+		SetExpr::Union(l, r)
+		| SetExpr::Intersect(l, r)
+		| SetExpr::Diff(l, r)
+		| SetExpr::Xor(l, r) => {
+			let (left_res, right_res) = std::thread::scope(|s| {
+				let h_l = s.spawn(|| eval_set_expr(l, cancel));
+				let h_r = s.spawn(|| eval_set_expr(r, cancel));
+				(
+					h_l.join().unwrap_or(Err(ExtractError::Failed("論理式の左側評価に失敗しました。"))),
+					h_r.join().unwrap_or(Err(ExtractError::Failed("論理式の右側評価に失敗しました。"))),
+				)
+			});
+			let (lt, lv) = left_res?;
+			let (rt, rv) = right_res?;
+			let (op_sym, tracks) = match expr {
+				SetExpr::Union(_, _) => ("|", expr::eval_union(lv, rv)),
+				SetExpr::Intersect(_, _) => ("&", expr::eval_intersect(lv, rv)),
+				SetExpr::Diff(_, _) => ("-", expr::eval_diff(lv, rv)),
+				SetExpr::Xor(_, _) => ("^", expr::eval_xor(lv, rv)),
+				SetExpr::Atom { .. } => unreachable!(),
+			};
+			Ok((format!("({lt} {op_sym} {rt})"), tracks))
+		}
 	}
 }
 

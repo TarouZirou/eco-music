@@ -1,0 +1,79 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Run unit tests & build release APK
+        working-directory: android
+        run: ./gradlew :app:testReleaseUnitTest :app:assembleRelease --no-daemon
+
+      - name: Sign & align release APK
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          BUILD_TOOLS="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -n1)"
+          RAW_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.0}"
+          VER="${TAG_NAME#v}"
+          OUT_APK="eco-music-${VER}.apk"
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.keystore
+          else
+            KEYSTORE_PASS="ecomusic-release"
+            KEY_ALIAS="ecomusic"
+            KEY_PASS="ecomusic-release"
+            keytool -genkeypair -v -keystore release.keystore -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=Eco Music, OU=Release, O=TarouZirou, C=JP"
+          fi
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks release.keystore \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUT_APK" aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          rm -f release.keystore aligned.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eco-music-apk
+          path: |
+            eco-music-*.apk
+            eco-music-*.apk.sha256
+
+      - name: Publish GitHub Release (latest tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            eco-music-*.apk
+            eco-music-*.apk.sha256

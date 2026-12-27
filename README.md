@@ -1,4 +1,4 @@
-# Eco Music 0.4.2
+# Eco Music 0.5.0
 
 YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp などの音楽共有サイト（単曲リンク・アルバム・再生リスト）およびローカル音声ファイル・フォルダに対応した、Linux / Android 用の超省メモリ音楽プレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中のアートワーク・サムネイルのみを 1 枚ずつ軽量表示します。
@@ -10,11 +10,11 @@ Google や各配信サービスの公式クライアントではありません�
 | 項目 | Linux | Android |
 |---|---|---|
 | 実装 | Rust（egui + `wp_viewporter` ネイティブ HiDPI CPU 描画 + インプロセス WebM/Opus） | Java / Android標準View |
-| 対応音源 | YouTube / YouTube Music / Spotify / Apple Music / SoundCloud / Bandcamp ほか `yt-dlp` 対応サイト全般（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（ドラッグ＆ドロップ対応） | YouTube / YouTube Music 再生リスト |
-| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + PipeWire-Pulse/ALSA（ローカル・非Opus時は単発 `ffmpeg`） | Media3 ExoPlayer（映像・字幕トラック無効） |
-| 即時再生＆次曲先読み | 音楽リンク貼り付け・ドロップで自動再生。次曲の URL 解決＋先頭 512 KiB（30〜60秒分）をバックグラウンドでプリロードし、次曲切替の読み込み待ちを 0 秒化 | 次曲の音声URL先行解決、Media3の連続キュー |
-| UI・操作 | 記号トランスポート（`▶` / `|◀` / `▶❚❚`・`❚❚` / `▶|` / `■`）、シャッフル記号、3段階リピート記号（No Repeat → Repeat → 1曲リピート）、インタラクティブシークバー、音量スライダー＆ミュート、PCRE2 正規表現検索、100件ずつのスクロール追加ロード | アプリ内ボタン・通知・メディアボタン |
-| 多言語対応 | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） | 日本語 |
+| 対応音源 | YouTube / YouTube Music / Spotify / Apple Music / SoundCloud / Bandcamp ほか `yt-dlp` 対応サイト全般（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（ドラッグ＆ドロップ対応）＋集合論理演算式 `(A) \| (B)`, `(A) & (B)`, `(A) - (B)`, `(A) ^ (B)` | YouTube / YouTube Music / Spotify（無制限リスト対応）/ Apple Music / SoundCloud / Bandcamp（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（SAF）＋集合論理演算式 `(A) \| (B)`, `(A) & (B)`, `(A) - (B)`, `(A) ^ (B)` |
+| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + PipeWire-Pulse/ALSA（ローカル・非Opus時は単発 `ffmpeg`） | Media3 ExoPlayer（映像・字幕トラック無効・ローカル音声直再生対応） |
+| 即時再生＆次曲先読み | 音楽リンク貼り付け・ドロップで自動再生。次曲の URL 解決＋先頭 512 KiB（30〜60秒分）をバックグラウンドでプリロードし、次曲切替の読み込み待ちを 0 秒化 | 音楽リンク貼り付け・共有で自動再生。次曲の音声URL先行解決＋スマートYouTube候補スコアリング |
+| UI・操作 | 記号トランスポート（`▶` / `\|◀` / `▶❚❚`・`❚❚` / `▶\|` / `■`）、シャッフル記号、4段階リピート記号（No Repeat → Repeat → 1曲リピート → A-B区間リピート）、赤A/青Bマーカー付きシークバー、音量スライダー＆ミュート、PCRE2 正規表現検索、100件ずつ最下層連続スクロールロード、ドット絵アプリアイコン | 記号トランスポート・シャッフル・4段階リピート（No Repeat → Repeat → 1曲 → A-B区間）、赤A/青Bマーカー付きシークバー、音量スライダー＆ミュート、PCRE 正規表現検索、100件ずつ最下層連続スクロールロード、ドット絵アプリアイコン |
+| 多言語対応 | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） |
 | サムネイル表示 | 再生中の1曲のみ（最大160×90・約57KiB、ローカルフォルダの `cover.jpg` 等にも対応） | 再生中の1曲のみ（`RGB_565`・約115KiB） |
 
 「重複なし」は各リストエントリーを一巡につき一度再生する意味です。
@@ -51,7 +51,7 @@ cargo build --release
 makepkg -si
 ```
 
-既に `eco-music-0.4.2-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.4.2-1-x86_64.pkg.tar.zst` でも導入できます。
+既に `eco-music-0.5.0-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.5.0-1-x86_64.pkg.tar.zst` でも導入できます。
 アプリケーションメニューの「Eco Music」から起動できます。バイナリは`/usr/bin/eco-music`、
 デスクトップエントリは`/usr/share/applications/dev.sapi.eco-music.desktop`に配置されます。
 
@@ -103,7 +103,7 @@ Android 8.0（API 26）以上を対象にしたネイティブアプリです。
 APKの提供・検証状況は`VALIDATION.md`を確認してください。
 
 1. GitHubの[Releases](https://github.com/TarouZirou/eco-music/releases)から
-   `eco-music-0.2.1.apk` を取得し、端末で開いてインストールします。
+   最新の `eco-music-0.5.0.apk` を取得し、端末で開いてインストールします。
    提供元の許可を求められたら、使用するインストーラーについて有効にします。
 2. アプリで再生リストURLを入力→「取得」→必要なら「登録」→「再生」。
 3. YouTube Musicの共有先としてEco Musicを選ぶこともできます。

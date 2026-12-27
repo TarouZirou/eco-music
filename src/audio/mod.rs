@@ -25,7 +25,7 @@ use std::io::{BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -59,6 +59,7 @@ pub struct AudioEngine {
 	prefetch_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 	pause_state: Arc<(Mutex<bool>, Condvar)>,
 	volume: Arc<AtomicU32>,
+	ab_loop: Arc<(AtomicU64, AtomicU64)>,
 	worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -73,12 +74,17 @@ impl AudioEngine {
 		let prefetch_cancel = Arc::new(Mutex::new(None));
 		let pause_state = Arc::new((Mutex::new(false), Condvar::new()));
 		let volume = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
+		let ab_loop = Arc::new((
+			AtomicU64::new(f64::NAN.to_bits()),
+			AtomicU64::new(f64::NAN.to_bits()),
+		));
 		let tc = Arc::clone(&track_cancel);
 		let pfc = Arc::clone(&prefetch_cancel);
 		let ps = Arc::clone(&pause_state);
 		let vol = Arc::clone(&volume);
+		let ab = Arc::clone(&ab_loop);
 		let worker = std::thread::spawn(move || {
-			engine_loop(rx, events, wake, tc, pfc, ps, vol);
+			engine_loop(rx, events, wake, tc, pfc, ps, vol, ab);
 		});
 		Self {
 			cmd_tx: Some(tx),
@@ -86,8 +92,13 @@ impl AudioEngine {
 			prefetch_cancel,
 			pause_state,
 			volume,
+			ab_loop,
 			worker: Some(worker),
 		}
+	}
+
+	pub fn set_ab_loop(&self, range: Option<(f64, f64)>) {
+		store_ab_loop(&self.ab_loop, range);
 	}
 
 	pub fn load_queue(&self, tracks: Vec<Track>, start_index: usize, repeat: RepeatMode) {
@@ -185,6 +196,27 @@ fn load_volume(vol: &AtomicU32) -> f32 {
 	f32::from_bits(vol.load(Ordering::Relaxed)).clamp(0.0, 1.0)
 }
 
+#[inline]
+fn store_ab_loop(ab: &(AtomicU64, AtomicU64), range: Option<(f64, f64)>) {
+	match range {
+		Some((a, b)) if a.is_finite() && b.is_finite() && b > a + 0.2 => {
+			ab.0.store(a.max(0.0).to_bits(), Ordering::Relaxed);
+			ab.1.store(b.to_bits(), Ordering::Relaxed);
+		}
+		_ => {
+			ab.0.store(f64::NAN.to_bits(), Ordering::Relaxed);
+			ab.1.store(f64::NAN.to_bits(), Ordering::Relaxed);
+		}
+	}
+}
+
+#[inline]
+fn load_ab_loop(ab: &(AtomicU64, AtomicU64)) -> Option<(f64, f64)> {
+	let a = f64::from_bits(ab.0.load(Ordering::Relaxed));
+	let b = f64::from_bits(ab.1.load(Ordering::Relaxed));
+	(a.is_finite() && b.is_finite() && b > a + 0.2).then_some((a.max(0.0), b))
+}
+
 fn emit_mpv_prop(events: &Sender<EcoEvent>, wake: &dyn Fn(), name: &str, data: serde_json::Value) {
 	let ev = json!({
 		"event": "property-change",
@@ -245,6 +277,7 @@ fn resolve_and_preload(
 	})
 }
 
+#[allow(clippy::too_many_arguments)]
 fn engine_loop(
 	rx: Receiver<AudioCommand>,
 	events: Sender<EcoEvent>,
@@ -253,6 +286,7 @@ fn engine_loop(
 	prefetch_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 	pause_state: Arc<(Mutex<bool>, Condvar)>,
 	volume: Arc<AtomicU32>,
+	ab_loop: Arc<(AtomicU64, AtomicU64)>,
 ) {
 	let mut queue: Vec<Track> = Vec::new();
 	let mut index: usize = 0;
@@ -326,12 +360,13 @@ fn engine_loop(
 			match repeat {
 				RepeatMode::All => index = 0,
 				RepeatMode::One => index = queue.len() - 1,
-				RepeatMode::Off => {
+				RepeatMode::Off | RepeatMode::AbLoop => {
 					playing = false;
 					sink = None;
 					current_resolved = None;
 					current_webm_params = None;
 					pending_seek = None;
+					store_ab_loop(&ab_loop, None);
 					emit_mpv_event(&events, wake.as_ref(), json!({"event": "idle"}));
 					crate::trim_heap();
 					continue;
@@ -474,7 +509,7 @@ fn engine_loop(
 						None
 					}
 				}
-				RepeatMode::Off => {
+				RepeatMode::Off | RepeatMode::AbLoop => {
 					if index + 1 < queue.len() {
 						Some(index + 1)
 					} else {
@@ -521,6 +556,7 @@ fn engine_loop(
 				&track_cancel,
 				&pause_state,
 				&volume,
+				&ab_loop,
 			)
 		} else if resolved.is_webm_opus {
 			play_webm_opus(
@@ -535,6 +571,7 @@ fn engine_loop(
 				&track_cancel,
 				&pause_state,
 				&volume,
+				&ab_loop,
 			)
 		} else {
 			play_ffmpeg_pcm(
@@ -548,21 +585,31 @@ fn engine_loop(
 				&track_cancel,
 				&pause_state,
 				&volume,
+				&ab_loop,
 			)
 		};
 
 		match outcome {
+			PlayOutcome::LoopTo(target_a) => {
+				pending_seek = Some(target_a);
+			}
 			PlayOutcome::Finished => {
-				if repeat != RepeatMode::One {
+				if repeat == RepeatMode::AbLoop
+					&& let Some((a, _)) = load_ab_loop(&ab_loop)
+				{
+					pending_seek = Some(a);
+				} else if repeat != RepeatMode::One {
 					index += 1;
 					current_resolved = None;
 					current_webm_params = None;
+					store_ab_loop(&ab_loop, None);
 				}
 			}
 			PlayOutcome::Error => {
 				sink = None;
 				current_resolved = None;
 				current_webm_params = None;
+				store_ab_loop(&ab_loop, None);
 				emit_mpv_event(
 					&events,
 					wake.as_ref(),
@@ -693,6 +740,7 @@ fn apply_command(
 
 enum PlayOutcome {
 	Finished,
+	LoopTo(f64),
 	Interrupted,
 	Error,
 }
@@ -710,6 +758,7 @@ fn play_webm_opus(
 	cancel: &Arc<AtomicBool>,
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
+	ab_loop: &(AtomicU64, AtomicU64),
 ) -> PlayOutcome {
 	let Some(mut decoder) = OpusDecoder::new() else {
 		return PlayOutcome::Error;
@@ -765,6 +814,7 @@ fn play_webm_opus(
 						cancel,
 						pause_state,
 						volume,
+						ab_loop,
 					);
 				}
 				Ok(None) | Err(_) => {
@@ -805,6 +855,7 @@ fn play_webm_opus(
 		cancel,
 		pause_state,
 		volume,
+		ab_loop,
 	)
 }
 
@@ -822,6 +873,7 @@ fn decode_webm_loop<R: Read>(
 	cancel: &Arc<AtomicBool>,
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
+	ab_loop: &(AtomicU64, AtomicU64),
 ) -> PlayOutcome {
 	let mut pcm = vec![0i16; MAX_FRAME_SAMPLES * OPUS_CHANNELS as usize];
 	let mut started = false;
@@ -855,6 +907,12 @@ fn decode_webm_loop<R: Read>(
 				// シーク目標時刻より前のフレームはデコードせず高速スキップ
 				if min_timestamp_secs > 0.5 && frame.timestamp_secs + 0.04 < min_timestamp_secs {
 					continue;
+				}
+				// A-B ループ終端到達時は即座に始点 A へ戻る
+				if let Some((a, b)) = load_ab_loop(ab_loop)
+					&& frame.timestamp_secs >= b
+				{
+					return PlayOutcome::LoopTo(a);
 				}
 				let Some(samples) = decoder.decode(&frame.data, &mut pcm) else {
 					continue;
@@ -933,6 +991,7 @@ fn play_local_file(
 	cancel: &Arc<AtomicBool>,
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
+	ab_loop: &(AtomicU64, AtomicU64),
 ) -> PlayOutcome {
 	// .webm ファイルかつ先頭再生なら外部プロセス無しで直接再生を試みる
 	if seek_secs <= 0.1
@@ -957,6 +1016,7 @@ fn play_local_file(
 			cancel,
 			pause_state,
 			volume,
+			ab_loop,
 		);
 		if !matches!(out, PlayOutcome::Error) {
 			return out;
@@ -999,6 +1059,7 @@ fn play_local_file(
 		cancel,
 		pause_state,
 		volume,
+		ab_loop,
 	);
 	unsafe {
 		libc::kill(-pid, libc::SIGKILL);
@@ -1020,6 +1081,7 @@ fn play_ffmpeg_pcm(
 	cancel: &Arc<AtomicBool>,
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
+	ab_loop: &(AtomicU64, AtomicU64),
 ) -> PlayOutcome {
 	if player::find_executable("ffmpeg").is_none() {
 		return PlayOutcome::Error;
@@ -1089,6 +1151,7 @@ fn play_ffmpeg_pcm(
 		cancel,
 		pause_state,
 		volume,
+		ab_loop,
 	);
 
 	feeder_cancel.store(true, Ordering::SeqCst);
@@ -1110,6 +1173,7 @@ fn pump_pcm_stdout<R: Read>(
 	cancel: &Arc<AtomicBool>,
 	pause_state: &Arc<(Mutex<bool>, Condvar)>,
 	volume: &AtomicU32,
+	ab_loop: &(AtomicU64, AtomicU64),
 ) -> PlayOutcome {
 	// 20ms = 960 frames * 2ch * 2bytes = 3840 bytes
 	let mut raw = [0u8; 3840];
@@ -1161,10 +1225,17 @@ fn pump_pcm_stdout<R: Read>(
 			break;
 		}
 		total_frames += frames as u64;
-		let sec = (base_secs + total_frames as f64 / 48_000.0).max(0.0) as u64;
+		let cur_secs = (base_secs + total_frames as f64 / 48_000.0).max(0.0);
+		let sec = cur_secs as u64;
 		if last_sec != Some(sec) {
 			last_sec = Some(sec);
 			emit_mpv_prop(events, wake.as_ref(), "time-pos", json!(sec as f64));
+		}
+		if let Some((a, b)) = load_ab_loop(ab_loop)
+			&& cur_secs >= b
+		{
+			outcome = PlayOutcome::LoopTo(a);
+			break;
 		}
 	}
 

@@ -1,4 +1,25 @@
-# 検証記録 — Eco Music 0.4.2
+# 検証記録 — Eco Music 0.5.0
+
+## 0.5.0 最下層連続ロード・A-B 区間リピート・集合論理演算・ドット絵アイコン・Android 版完全同期とリリース APK 検証
+
+- **最下層連続スクロールロード（`src/ui/mod.rs`, `android/.../MainActivity.java`）**:
+  - 1 曲ずつの個別取得は `yt-dlp`/HTTP 呼び出しが 100 倍になり負荷・レート制限が悪化するため 100 件バッチを維持しつつ、最下層へ到達して追加読み込みが完了した際は新しい最下層へ自動で進み、続きがある限り次の 100 件も自動で連続ロードするよう改修（ユーザーが上方向へスクロールした時点で即座に連鎖停止）。
+- **A-B 区間リピート（始点: 赤 `#EE3232` / 終点: 青 `#3282FF`）（`src/settings.rs`, `src/audio/mod.rs`, `src/ui/{theme,mod}.rs`, `android/.../{AbSeekBarView,PlaybackService,MainActivity}.java`）**:
+  - リピートを `Off → All → One → A-B → Off` の 4 段階へ拡張。
+  - シークバー上で始点 A（赤）と終点 B（青）を直接設定・ドラッグ移動でき（右クリック／Shift+クリック／マーカー直接ドラッグ／LCD 内赤 A・青 B・× チップボタン）、終点 B 到達時に `yt-dlp` 再解決 0ms で始点 A へ即時ループ。`mpv` フォールバック（`ab-loop-a` / `ab-loop-b`）および Android Media3 ExoPlayer にも対応。
+- **リンク入力欄の集合論理演算（`src/expr.rs`, `src/extract.rs`, `src/urls.rs`, `android/.../SetExpr.java`）**:
+  - `(リンク1) | (リンク2)`（和集合）、`(リンク1) & (リンク2)`（共通部分）、`(リンク1) - (リンク2)`（差集合）、`(リンク1) ^ (リンク2)`（対称差）、入れ子括弧 `((A | B) & C)` にプレイリスト・単曲・ローカル問わず対応。
+  - URL クエリ内の `&`（`?v=abc&list=PL...`）やハイフン `-` は誤分割せず、YouTube ID・完全キー・正規化タイトル＋アーティスト名によるクロスプラットフォーム一致判定（例: YouTube 再生リスト & Spotify 再生リスト）に対応。
+- **カスタムドット絵アイコン（`assets/icons/music_icon.png` → Linux / Android 全サイズ最近傍補間）**:
+  - ルート直下の `music_icon.png`（16×16）を `assets/icons/music_icon.png` へ整理し、`ffmpeg -vf scale=W:H:flags=neighbor` による完全最近傍補間（グラデーション補間なし）で Linux hicolor アイコン（16〜512px）・ウィンドウ実行時アイコン（64×64）・Android `mipmap-{mdpi..xxxhdpi}` ランチャーアイコンを生成・適用。`PKGBUILD` にも全サイズインストールを反映。
+- **Android 版（ソフトウェア版 / APK）完全同期＆リリース APK ビルド**:
+  - Android アプリを `v0.2.1` → `v0.5.0`（`versionCode 5`）へ全面刷新し、マルチサイト（YouTube 単曲/リスト・Spotify 無制限 Pathfinder ページング・Apple Music JSON-LD・SoundCloud/Bandcamp・ローカル SAF ファイル/フォルダ）、集合論理演算、100 件最下層連続ロード、PCRE 正規表現検索、赤 A/青 B シークバー＆A-B ループ、4 段階リピート、記号ボタン、音量スライダー、9 言語切替、ドット絵アイコンをすべて適用。
+  - `.github/workflows/release-apk.yml` を追加し、最新タグ push 時の APK 自動ビルド・署名・GitHub Release 公開に対応。
+- **検証**:
+  - Linux `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
+  - Linux `cargo test --release --locked --offline`: **69 件通過**（集合論理演算パーサ/優先順位/クロスプラットフォーム一致、A-B ループ正規化＆4 段階リピート、最下層連続連鎖ロード、2x HiDPI A-B マーカー実レンダリング目視確認を含む）。
+  - Android `./gradlew :app:testReleaseUnitTest :app:lintVitalRelease :app:assembleRelease`: **11 件通過**（`CoreTest` 全通過・Lint 通過）。
+  - 配布用リリース APK `eco-music-0.5.0.apk`（5.2 MiB）を `zipalign -p 4` ＋ `apksigner`（APK Signature Scheme v2 / v3）で署名し、`apksigner verify --verbose` 通過を確認。
 
 ## 0.4.2 遅延 100 件ページング・PCRE2 正規表現検索の実装と検証記録
 

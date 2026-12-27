@@ -37,6 +37,10 @@ pub mod palette {
 	pub const LCD_TEXT: Color32 = Color32::from_rgb(0xE2, 0xF2, 0xE6);
 	pub const LCD_GREEN: Color32 = Color32::from_rgb(0x4E, 0xE0, 0x68);
 	pub const LCD_DIM: Color32 = Color32::from_rgb(0x2A, 0x3E, 0x30);
+	/// A-B 区間リピート用マーカー（始点: 赤、終点: 青）
+	pub const AB_START: Color32 = Color32::from_rgb(0xEE, 0x32, 0x32);
+	pub const AB_END: Color32 = Color32::from_rgb(0x32, 0x82, 0xFF);
+	pub const AB_RANGE_DIM: Color32 = Color32::from_rgb(0x30, 0x56, 0x46);
 }
 
 /// 矩形を論理 1px 整数グリッドへスナップする。
@@ -232,23 +236,40 @@ pub fn bevel_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
 	response
 }
 
-/// クラシック LCD セグメント・インタラクティブシークバー（幅いっぱい、高さ 12px）。
-/// クリック／ドラッグで再生位置（秒）を指定でき、確定時に `Some(target_secs)` を返す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbMarker {
+	Start,
+	End,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeekBarResult {
+	pub seek_to: Option<f64>,
+	pub ab_changed: bool,
+}
+
+/// クラシック LCD セグメント・インタラクティブシークバー（A-B 区間マーカー付き、幅いっぱい、高さ 14px）。
+/// - 左クリック／ドラッグ: 再生位置シーク（赤 A / 青 B マーカー近傍なら直接ドラッグ移動）
+/// - 右クリック または Shift+左クリック: 赤 A（始点）→ 青 B（終点）→ 解除 の順にシークバー上で設定
+#[allow(clippy::too_many_arguments)]
 pub fn lcd_seek_bar(
 	ui: &mut Ui,
 	position: f64,
 	duration: f64,
 	scrub_pos: &mut Option<f64>,
+	ab_start: &mut Option<f64>,
+	ab_end: &mut Option<f64>,
+	ab_drag: &mut Option<AbMarker>,
 	can_seek: bool,
 	tooltip: &str,
-) -> Option<f64> {
+) -> SeekBarResult {
 	let width = ui.available_width().max(24.0).floor();
 	let sense = if can_seek && duration > 0.5 {
 		Sense::click_and_drag()
 	} else {
 		Sense::hover()
 	};
-	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 12.0), sense);
+	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 14.0), sense);
 	let r = snap_rect(rect);
 	let inner_x0 = r.min.x + 2.0;
 	let inner_x1 = (r.max.x - 2.0).max(inner_x0 + 1.0);
@@ -256,29 +277,112 @@ pub fn lcd_seek_bar(
 	let inner_y1 = r.max.y - 2.0;
 	let inner_w = (inner_x1 - inner_x0).max(1.0);
 
-	let mut committed_seek = None;
-	let pointer_secs = response.interact_pointer_pos().or_else(|| response.hover_pos()).map(|pos| {
+	let mut res = SeekBarResult::default();
+	let secs_to_x = |secs: f64| -> f32 {
+		let f = if duration > 0.0 {
+			(secs / duration).clamp(0.0, 1.0) as f32
+		} else {
+			0.0
+		};
+		(inner_x0 + inner_w * f).clamp(inner_x0, inner_x1 - 1.0).floor()
+	};
+	let pointer_pos = response.interact_pointer_pos().or_else(|| response.hover_pos());
+	let pointer_secs = pointer_pos.map(|pos| {
 		let f = ((pos.x - inner_x0) / inner_w).clamp(0.0, 1.0) as f64;
 		f * duration.max(0.0)
 	});
 
 	if can_seek && duration > 0.5 {
-		if response.dragged() {
+		let shift_click = response.clicked() && ui.input(|i| i.modifiers.shift);
+		if response.secondary_clicked() || shift_click {
 			if let Some(secs) = pointer_secs {
-				*scrub_pos = Some(secs);
+				let clamped = secs.clamp(0.0, duration);
+				if ab_start.is_none() {
+					*ab_start = Some(clamped);
+				} else if ab_end.is_none() {
+					let a = ab_start.unwrap_or(0.0);
+					let (lo, hi) = if clamped >= a { (a, clamped) } else { (clamped, a) };
+					let hi = (hi.max(lo + 0.5)).min(duration);
+					let lo = lo.min((hi - 0.5).max(0.0));
+					*ab_start = Some(lo);
+					*ab_end = Some(hi);
+				} else {
+					*ab_start = None;
+					*ab_end = None;
+				}
+				res.ab_changed = true;
 			}
-		} else if response.drag_stopped() {
-			if let Some(secs) = scrub_pos.take().or(pointer_secs) {
-				committed_seek = Some(secs.clamp(0.0, (duration - 0.5).max(0.0)));
+		} else {
+			if response.drag_started_by(egui::PointerButton::Primary)
+				&& let Some(pos) = pointer_pos
+			{
+				let hit_a = ab_start.is_some_and(|a| (pos.x - secs_to_x(a)).abs() <= 7.0);
+				let hit_b = ab_end.is_some_and(|b| (pos.x - secs_to_x(b)).abs() <= 7.0);
+				*ab_drag = if hit_a && (!hit_b || pos.x <= secs_to_x(ab_start.unwrap_or(0.0))) {
+					Some(AbMarker::Start)
+				} else if hit_b {
+					Some(AbMarker::End)
+				} else {
+					None
+				};
 			}
-		} else if response.clicked() {
-			*scrub_pos = None;
-			if let Some(secs) = pointer_secs {
-				committed_seek = Some(secs.clamp(0.0, (duration - 0.5).max(0.0)));
+
+			if let Some(marker) = *ab_drag {
+				if response.dragged() {
+					if let Some(secs) = pointer_secs {
+						let clamped = secs.clamp(0.0, duration);
+						match marker {
+							AbMarker::Start => {
+								if let Some(b) = *ab_end {
+									if clamped > b {
+										*ab_start = Some(b);
+										*ab_end = Some(clamped);
+										*ab_drag = Some(AbMarker::End);
+									} else {
+										*ab_start = Some(clamped);
+									}
+								} else {
+									*ab_start = Some(clamped);
+								}
+							}
+							AbMarker::End => {
+								if let Some(a) = *ab_start {
+									if clamped < a {
+										*ab_end = Some(a);
+										*ab_start = Some(clamped);
+										*ab_drag = Some(AbMarker::Start);
+									} else {
+										*ab_end = Some(clamped);
+									}
+								} else {
+									*ab_end = Some(clamped);
+								}
+							}
+						}
+						res.ab_changed = true;
+					}
+				} else if response.drag_stopped() {
+					*ab_drag = None;
+					res.ab_changed = true;
+				}
+			} else if response.dragged() {
+				if let Some(secs) = pointer_secs {
+					*scrub_pos = Some(secs);
+				}
+			} else if response.drag_stopped() {
+				if let Some(secs) = scrub_pos.take().or(pointer_secs) {
+					res.seek_to = Some(secs.clamp(0.0, (duration - 0.5).max(0.0)));
+				}
+			} else if response.clicked() {
+				*scrub_pos = None;
+				if let Some(secs) = pointer_secs {
+					res.seek_to = Some(secs.clamp(0.0, (duration - 0.5).max(0.0)));
+				}
 			}
 		}
 	} else {
 		*scrub_pos = None;
+		*ab_drag = None;
 	}
 
 	let display_pos = scrub_pos.unwrap_or(position);
@@ -296,18 +400,34 @@ pub fn lcd_seek_bar(
 	fill_px(p, r.min.x, r.max.y - 1.0, r.max.x, r.max.y, palette::LCD_DIM);
 	fill_px(p, r.max.x - 1.0, r.min.y, r.max.x, r.max.y, palette::LCD_DIM);
 
+	let ab_span = match (*ab_start, *ab_end) {
+		(Some(a), Some(b)) if duration > 0.5 => Some((secs_to_x(a.min(b)), secs_to_x(a.max(b)))),
+		_ => None,
+	};
+
 	let fill_w = (inner_w * fraction).floor();
 	// 4px セグメント＋1px 隙間（クラシック LED メーター風）
 	let mut x = inner_x0;
 	while x + 1.0 < inner_x1 {
 		let seg_x1 = (x + 4.0).min(inner_x1);
+		let in_ab = ab_span.is_some_and(|(ax, bx)| seg_x1 > ax && x < bx);
 		let color = if x < inner_x0 + fill_w {
 			palette::LCD_GREEN
+		} else if in_ab {
+			palette::AB_RANGE_DIM
 		} else {
 			palette::LCD_DIM
 		};
 		fill_px(p, x, inner_y0, seg_x1, inner_y1, color);
 		x += 5.0;
+	}
+
+	// A-B 区間の上下ハイライト帯
+	if let Some((ax, bx)) = ab_span
+		&& bx > ax
+	{
+		fill_px(p, ax, r.min.y + 1.0, bx, r.min.y + 2.0, palette::LCD_TEXT);
+		fill_px(p, ax, r.max.y - 2.0, bx, r.max.y - 1.0, palette::LCD_TEXT);
 	}
 
 	// シーク可能時は現在位置（またはドラッグ位置）に明るい 3px ツマミマーカーを表示
@@ -321,15 +441,35 @@ pub fn lcd_seek_bar(
 			r.max.y - 1.0,
 			palette::LCD_TEXT,
 		);
-		if let Some(secs) = pointer_secs
-			&& (response.hovered() || response.dragged())
-		{
-			let t = secs.max(0.0) as u64;
-			response.on_hover_text(format!("{}:{:02} · {tooltip}", t / 60, t % 60));
-		}
 	}
 
-	committed_seek
+	// 始点 A（赤）マーカー描画
+	if let Some(a) = *ab_start
+		&& duration > 0.5
+	{
+		let ax = secs_to_x(a).clamp(inner_x0 + 1.0, inner_x1 - 2.0);
+		fill_px(p, ax - 1.0, r.min.y, ax + 2.0, r.max.y, palette::AB_START);
+		fill_px(p, ax - 2.0, r.min.y, ax + 3.0, r.min.y + 3.0, palette::AB_START);
+	}
+	// 終点 B（青）マーカー描画
+	if let Some(b) = *ab_end
+		&& duration > 0.5
+	{
+		let bx = secs_to_x(b).clamp(inner_x0 + 1.0, inner_x1 - 2.0);
+		fill_px(p, bx - 1.0, r.min.y, bx + 2.0, r.max.y, palette::AB_END);
+		fill_px(p, bx - 2.0, r.max.y - 3.0, bx + 3.0, r.max.y, palette::AB_END);
+	}
+
+	if can_seek
+		&& duration > 0.5
+		&& let Some(secs) = pointer_secs
+		&& (response.hovered() || response.dragged())
+	{
+		let t = secs.max(0.0) as u64;
+		response.on_hover_text(format!("{}:{:02} · {tooltip}", t / 60, t % 60));
+	}
+
+	res
 }
 
 /// トランスポート・モード切替・音量用のベクタ／ピクセル記号アイコン。
@@ -354,6 +494,8 @@ pub enum Icon {
 	Repeat,
 	/// ループ矢印＋「1」（1曲リピート）
 	RepeatOne,
+	/// ループ矢印＋赤始点・青終点バー（A-B 区間リピート）
+	RepeatAb,
 	/// スピーカー（音量オン）
 	VolumeHigh,
 	/// スピーカー＋×（ミュート）
@@ -519,7 +661,7 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
 			p.add(egui::Shape::convex_polygon(top_head, col, Stroke::NONE));
 			p.add(egui::Shape::convex_polygon(bot_head, col, Stroke::NONE));
 		}
-		Icon::Repeat | Icon::RepeatOne => {
+		Icon::Repeat | Icon::RepeatOne | Icon::RepeatAb => {
 			// Spotify / YouTube Music 風の循環矢印ループ
 			let y_top = c.y - 4.0;
 			let y_bot = c.y + 4.0;
@@ -548,6 +690,11 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
 				fill_px(p, c.x - 0.5, c.y - 2.5, c.x + 1.0, c.y + 2.5, col);
 				fill_px(p, c.x - 2.0, c.y - 1.5, c.x - 0.5, c.y - 0.5, col);
 				fill_px(p, c.x - 2.0, c.y + 1.5, c.x + 2.5, c.y + 2.5, col);
+			} else if matches!(icon, Icon::RepeatAb) {
+				// A-B 区間リピート時は中央に始点(赤)と終点(青)の2本マーカー＋接続バーを描画
+				fill_px(p, c.x - 3.5, c.y - 2.0, c.x - 1.5, c.y + 2.0, palette::AB_START);
+				fill_px(p, c.x - 1.0, c.y - 0.5, c.x + 1.0, c.y + 0.5, col);
+				fill_px(p, c.x + 1.5, c.y - 2.0, c.x + 3.5, c.y + 2.0, palette::AB_END);
 			}
 		}
 		Icon::VolumeHigh => {

@@ -2,7 +2,7 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.4.2
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='YouTube / Spotify / Apple Music / SoundCloud / Bandcamp・ローカル音声対応の超省メモリ・多言語レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')
@@ -53,6 +53,9 @@ package() {
   cd "$pkgname-$pkgver"
   install -Dm0755 "target/release/$pkgname" -t "$pkgdir/usr/bin/"
   install -Dm0644 dev.sapi.eco-music.desktop -t "$pkgdir/usr/share/applications/"
+  for s in 16 32 48 64 128 256 512; do
+    install -Dm0644 "assets/icons/eco-music-${s}.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/${pkgname}.png"
+  done
   install -Dm0644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm0644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
 }

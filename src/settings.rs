@@ -7,13 +7,14 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// 3 段階リピートモード: `Off (No Repeat)` → `All (Repeat)` → `One (1曲リピート)` → `Off`。
+/// 4 段階リピートモード: `Off (No Repeat)` → `All (Repeat)` → `One (1曲リピート)` → `AbLoop (A-B リピート)` → `Off`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RepeatMode {
 	#[default]
 	Off,
 	All,
 	One,
+	AbLoop,
 }
 
 impl RepeatMode {
@@ -22,7 +23,8 @@ impl RepeatMode {
 		match self {
 			Self::Off => Self::All,
 			Self::All => Self::One,
-			Self::One => Self::Off,
+			Self::One => Self::AbLoop,
+			Self::AbLoop => Self::Off,
 		}
 	}
 }
@@ -107,10 +109,11 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn repeat_mode_cycles_off_all_one_off() {
+	fn repeat_mode_cycles_off_all_one_ab_off() {
 		assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
 		assert_eq!(RepeatMode::All.next(), RepeatMode::One);
-		assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+		assert_eq!(RepeatMode::One.next(), RepeatMode::AbLoop);
+		assert_eq!(RepeatMode::AbLoop.next(), RepeatMode::Off);
 	}
 
 	#[test]

@@ -1,6 +1,6 @@
 [package]
 name = "eco-music"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 description = "YouTube Musicの公開・限定公開再生リストを聴く超省メモリ・サムネイル対応レガシーGUIプレーヤー"
 license = "GPL-3.0-or-later"

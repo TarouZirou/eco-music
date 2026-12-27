@@ -425,9 +425,9 @@ pub fn classify_input(raw: &str) -> Result<InputKind, UrlError> {
 	})
 }
 
-/// ブックマーク保存用に任意の有効入力（マルチサイトURL・ローカルパス）を正規化する。
+/// ブックマーク保存用に任意の有効入力（マルチサイトURL・ローカルパス・論理演算式）を正規化する。
 pub fn normalize_bookmark_url(raw: &str) -> Result<String, UrlError> {
-	classify_input(raw).map(|k| k.canonical())
+	crate::expr::parse_expr(raw).map(|e| e.canonical())
 }
 
 /// 任意の HTTPS サムネイル URL として安全か検証する。

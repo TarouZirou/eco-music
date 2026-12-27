@@ -8,6 +8,7 @@ pub mod theme;
 use eco_music::EcoEvent;
 use eco_music::audio::{self, AudioEngine};
 use eco_music::bookmarks::{self, Bookmark};
+use eco_music::expr;
 use eco_music::extract::{self, PageCursor, Track};
 use eco_music::i18n::{Lang, Strings};
 use eco_music::player::{self, PlayerHandle};
@@ -77,8 +78,6 @@ pub struct EcoMusic {
 	load_more_thread: Option<std::thread::JoinHandle<()>>,
 	stick_to_bottom_on_append: bool,
 	scroll_to_bottom_once: bool,
-	await_scroll_down: bool,
-	last_scroll_y: f32,
 	search_query: String,
 	search_case_sensitive: bool,
 	search_error: Option<String>,
@@ -101,6 +100,9 @@ pub struct EcoMusic {
 	position: f64,
 	duration: f64,
 	scrub_pos: Option<f64>,
+	ab_start: Option<f64>,
+	ab_end: Option<f64>,
+	ab_drag: Option<theme::AbMarker>,
 	thumbnail: Option<egui::TextureHandle>,
 	thumbnail_key: Option<String>,
 	thumb_generation: u64,
@@ -143,8 +145,6 @@ impl EcoMusic {
 			load_more_thread: None,
 			stick_to_bottom_on_append: false,
 			scroll_to_bottom_once: false,
-			await_scroll_down: false,
-			last_scroll_y: 0.0,
 			search_query: String::new(),
 			search_case_sensitive: false,
 			search_error: None,
@@ -171,6 +171,9 @@ impl EcoMusic {
 			position: 0.0,
 			duration: 0.0,
 			scrub_pos: None,
+			ab_start: None,
+			ab_end: None,
+			ab_drag: None,
 			thumbnail: None,
 			thumbnail_key: None,
 			thumb_generation: 0,
@@ -270,6 +273,9 @@ impl EcoMusic {
 		self.playback_active = false;
 		self.paused = false;
 		self.scrub_pos = None;
+		self.ab_start = None;
+		self.ab_end = None;
+		self.ab_drag = None;
 		self.clear_thumbnail();
 		self.position = 0.0;
 		self.duration = 0.0;
@@ -322,8 +328,8 @@ impl EcoMusic {
 		if self.busy {
 			return;
 		}
-		let kind = match urls::classify_input(&self.url) {
-			Ok(k) => k,
+		let parsed = match expr::parse_expr(&self.url) {
+			Ok(e) => e,
 			Err(_) => {
 				self.error_popup = Some(self.tr().err_invalid_input.into());
 				return;
@@ -331,7 +337,7 @@ impl EcoMusic {
 		};
 		let raw = self.url.clone();
 		// 単曲リンク・単一ローカルファイルは自動的に即時再生する
-		self.autoplay_after_load = autoplay || kind.is_single_track();
+		self.autoplay_after_load = autoplay || parsed.is_single_track();
 		self.busy = true;
 		self.loading_more = false;
 		self.load_more_cancel.store(true, Ordering::SeqCst);
@@ -339,8 +345,6 @@ impl EcoMusic {
 		self.total_hint = None;
 		self.stick_to_bottom_on_append = false;
 		self.scroll_to_bottom_once = false;
-		self.await_scroll_down = false;
-		self.last_scroll_y = 0.0;
 		self.generation += 1;
 		let token = self.generation;
 		self.status = StatusState::Loading;
@@ -525,11 +529,15 @@ impl EcoMusic {
 		}
 		if let Some(PlaybackBackend::Native(engine)) = &self.backend {
 			engine.set_volume(self.volume);
+			engine.set_ab_loop(None);
 			engine.load_queue(queue, start_index, self.repeat);
 		}
 		self.playback_active = true;
 		self.paused = false;
 		self.scrub_pos = None;
+		self.ab_start = None;
+		self.ab_end = None;
+		self.ab_drag = None;
 		self.status = StatusState::FetchingAudio;
 	}
 
@@ -611,7 +619,95 @@ impl EcoMusic {
 		self.playback_active = true;
 		self.paused = false;
 		self.scrub_pos = None;
+		self.ab_start = None;
+		self.ab_end = None;
+		self.ab_drag = None;
 		self.status = StatusState::FetchingAudio;
+	}
+
+	fn active_ab_range(&self) -> Option<(f64, f64)> {
+		if self.repeat != RepeatMode::AbLoop {
+			return None;
+		}
+		match (self.ab_start, self.ab_end) {
+			(Some(a), Some(b)) if b > a + 0.2 => Some((a, b)),
+			_ => None,
+		}
+	}
+
+	fn sync_ab_loop(&self) {
+		let range = self.active_ab_range();
+		match &self.backend {
+			Some(PlaybackBackend::Native(engine)) => engine.set_ab_loop(range),
+			Some(PlaybackBackend::Mpv { handle, .. }) => self.apply_mpv_ab_loop(handle, range),
+			None => {}
+		}
+	}
+
+	fn apply_mpv_ab_loop(&self, handle: &PlayerHandle, range: Option<(f64, f64)>) {
+		match range {
+			Some((a, b)) => {
+				handle.command(&[json!("set_property"), json!("ab-loop-a"), json!(a)]);
+				handle.command(&[json!("set_property"), json!("ab-loop-b"), json!(b)]);
+			}
+			None => {
+				handle.command(&[json!("set_property"), json!("ab-loop-a"), json!("no")]);
+				handle.command(&[json!("set_property"), json!("ab-loop-b"), json!("no")]);
+			}
+		}
+	}
+
+	fn apply_ab_change(&mut self) {
+		if self.ab_start.is_some()
+			&& self.ab_end.is_some()
+			&& self.repeat != RepeatMode::AbLoop
+		{
+			self.repeat = RepeatMode::AbLoop;
+			self.set_repeat();
+			self.persist_settings();
+		}
+		self.sync_ab_loop();
+		if let Some((a, b)) = self.active_ab_range()
+			&& self.position >= b
+		{
+			self.transport_seek(a);
+		}
+	}
+
+	fn set_ab_point(&mut self, is_start: bool) {
+		if !self.playback_active || self.duration <= 0.5 {
+			return;
+		}
+		let t = self.scrub_pos.unwrap_or(self.position).clamp(0.0, self.duration);
+		if is_start {
+			if let Some(b) = self.ab_end {
+				if t >= b {
+					self.ab_start = Some(b);
+					self.ab_end = Some((t.max(b + 0.5)).min(self.duration));
+				} else {
+					self.ab_start = Some(t);
+				}
+			} else {
+				self.ab_start = Some(t);
+			}
+		} else if let Some(a) = self.ab_start {
+			if t <= a {
+				self.ab_end = Some((a.max(t + 0.5)).min(self.duration));
+				self.ab_start = Some(t.min((a - 0.5).max(0.0)));
+			} else {
+				self.ab_end = Some(t);
+			}
+		} else {
+			self.ab_end = Some(t);
+		}
+		self.apply_ab_change();
+	}
+
+	fn clear_ab_points(&mut self) {
+		self.ab_start = None;
+		self.ab_end = None;
+		self.ab_drag = None;
+		self.sync_ab_loop();
 	}
 
 	fn transport_seek(&mut self, target_secs: f64) {
@@ -632,7 +728,7 @@ impl EcoMusic {
 
 	fn apply_mpv_repeat(&self, handle: &PlayerHandle) {
 		let (loop_pl, loop_file) = match self.repeat {
-			RepeatMode::Off => ("no", "no"),
+			RepeatMode::Off | RepeatMode::AbLoop => ("no", "no"),
 			RepeatMode::All => ("inf", "no"),
 			RepeatMode::One => ("no", "inf"),
 		};
@@ -646,11 +742,15 @@ impl EcoMusic {
 			json!("loop-file"),
 			Value::from(loop_file),
 		]);
+		self.apply_mpv_ab_loop(handle, self.active_ab_range());
 	}
 
 	fn set_repeat(&self) {
 		match &self.backend {
-			Some(PlaybackBackend::Native(engine)) => engine.set_repeat(self.repeat),
+			Some(PlaybackBackend::Native(engine)) => {
+				engine.set_repeat(self.repeat);
+				engine.set_ab_loop(self.active_ab_range());
+			}
 			Some(PlaybackBackend::Mpv { handle, .. }) => self.apply_mpv_repeat(handle),
 			None => {}
 		}
@@ -826,7 +926,6 @@ impl EcoMusic {
 				self.filter_dirty = true;
 				self.stick_to_bottom_on_append = false;
 				self.scroll_to_bottom_once = false;
-				self.await_scroll_down = false;
 				self.status = StatusState::Loaded {
 					title,
 					count: self.tracks.len(),
@@ -853,12 +952,12 @@ impl EcoMusic {
 				if total_hint.is_some() {
 					self.total_hint = total_hint;
 				}
+				let should_chain = self.stick_to_bottom_on_append && added > 0;
 				if added > 0 {
 					self.filter_dirty = true;
-					// 一番下まで進んでロードした場合は、とどまらずに新しい最下層へ進める
-					if self.stick_to_bottom_on_append {
+					// 一番下まで進んでロードした場合は、とどまらずに新しい最下層へ進め、続きがあれば連続ロードする
+					if should_chain {
 						self.scroll_to_bottom_once = true;
-						self.await_scroll_down = true;
 					}
 				}
 				self.stick_to_bottom_on_append = false;
@@ -867,6 +966,9 @@ impl EcoMusic {
 						title: self.loaded_title.clone(),
 						count: self.tracks.len(),
 					};
+				}
+				if should_chain && self.next_cursor.is_some() {
+					self.load_more(true);
 				}
 				eco_music::trim_heap();
 			}
@@ -918,6 +1020,12 @@ impl EcoMusic {
 				match name {
 					"media-title" => {
 						if let Some(title) = data.and_then(Value::as_str) {
+							if self.now != title {
+								self.ab_start = None;
+								self.ab_end = None;
+								self.ab_drag = None;
+								self.sync_ab_loop();
+							}
 							self.now = title.to_owned();
 							self.now_is_placeholder = false;
 						}
@@ -978,6 +1086,9 @@ impl EcoMusic {
 				self.playback_active = false;
 				self.paused = false;
 				self.scrub_pos = None;
+				self.ab_start = None;
+				self.ab_end = None;
+				self.ab_drag = None;
 				self.position = 0.0;
 				self.duration = 0.0;
 				self.clear_thumbnail();
@@ -1150,11 +1261,12 @@ impl EcoMusic {
 						self.persist_settings();
 					}
 
-					// 🔁 / 🔁1 リピート記号（No Repeat → Repeat → Repeat One → No Repeat）
+					// 🔁 / 🔁1 / 🔁A-B リピート記号（No Repeat → Repeat → Repeat One → A-B Repeat → No Repeat）
 					let (rep_icon, rep_active, rep_tip) = match self.repeat {
 						RepeatMode::Off => (theme::Icon::Repeat, false, tr.tip_repeat_off),
 						RepeatMode::All => (theme::Icon::Repeat, true, tr.tip_repeat_all),
 						RepeatMode::One => (theme::Icon::RepeatOne, true, tr.tip_repeat_one),
+						RepeatMode::AbLoop => (theme::Icon::RepeatAb, true, tr.tip_repeat_ab),
 					};
 					if theme::icon_button(ui, rep_icon, rep_active, btn_sz, rep_tip).clicked() {
 						self.repeat = self.repeat.next();
@@ -1241,27 +1353,76 @@ impl EcoMusic {
 						.truncate(),
 					);
 					let shown_pos = self.scrub_pos.unwrap_or(self.position);
-					lcd_ui.add(
-						egui::Label::new(
-							egui::RichText::new(format!(
-								"{} / {}",
-								fmt_clock(shown_pos),
-								fmt_clock(self.duration)
-							))
-							.monospace()
-							.color(theme::palette::LCD_GREEN),
-						)
-						.truncate(),
-					);
 					let can_seek = self.playback_active && self.backend.is_some();
-					if let Some(target_secs) = theme::lcd_seek_bar(
+					let mut click_set_a = false;
+					let mut click_set_b = false;
+					let mut click_clear_ab = false;
+					lcd_ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(format!(
+									"{} / {}",
+									fmt_clock(shown_pos),
+									fmt_clock(self.duration)
+								))
+								.monospace()
+								.color(theme::palette::LCD_GREEN),
+							)
+							.selectable(false),
+						);
+						if can_seek && self.duration > 0.5 {
+							ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+								if (self.ab_start.is_some() || self.ab_end.is_some())
+									&& lcd_ab_chip(ui, "×", theme::palette::LCD_TEXT, tr.tip_ab_clear)
+										.clicked()
+								{
+									click_clear_ab = true;
+								}
+								let b_label = self
+									.ab_end
+									.map(|t| format!("B {}", fmt_clock(t)))
+									.unwrap_or_else(|| "B".to_owned());
+								if lcd_ab_chip(ui, &b_label, theme::palette::AB_END, tr.tip_ab_set_b)
+									.clicked()
+								{
+									click_set_b = true;
+								}
+								let a_label = self
+									.ab_start
+									.map(|t| format!("A {}", fmt_clock(t)))
+									.unwrap_or_else(|| "A".to_owned());
+								if lcd_ab_chip(ui, &a_label, theme::palette::AB_START, tr.tip_ab_set_a)
+									.clicked()
+								{
+									click_set_a = true;
+								}
+							});
+						}
+					});
+					if click_clear_ab {
+						self.clear_ab_points();
+					} else if click_set_a {
+						self.set_ab_point(true);
+					} else if click_set_b {
+						self.set_ab_point(false);
+					}
+					let seek_res = theme::lcd_seek_bar(
 						&mut lcd_ui,
 						self.position,
 						self.duration,
 						&mut self.scrub_pos,
+						&mut self.ab_start,
+						&mut self.ab_end,
+						&mut self.ab_drag,
 						can_seek,
 						tr.tip_seek,
-					) {
+					);
+					if seek_res.ab_changed {
+						self.apply_ab_change();
+					}
+					if let Some(target_secs) = seek_res.seek_to {
 						self.transport_seek(target_secs);
 					}
 				});
@@ -1451,7 +1612,8 @@ impl EcoMusic {
 				);
 				let pasted_link = url_resp.changed()
 					&& (had_paste_event || self.url.len().saturating_sub(prev_len) >= 8)
-					&& urls::classify_input(&self.url).is_ok();
+					&& expr::parse_expr(&self.url)
+						.is_ok_and(|e| !e.is_compound() || prev_len == 0);
 				if !self.busy && pasted_link {
 					// リンクまたはパスを貼り付けただけで即座に読み込み＆再生する
 					self.load_with_autoplay(true);
@@ -1651,26 +1813,12 @@ impl EcoMusic {
 				};
 				let total_rows = visible_len + usize::from(self.loading_more);
 
-				// 下方向スクロール入力（ホイール下・ドラッグ・Down/PageDown）を検知
-				let user_scrolled_down = list_ui.input(|i| {
-					i.smooth_scroll_delta.y < -0.5
-						|| i.events.iter().any(|e| {
-							matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y < 0.0)
-						})
-						|| i.key_down(egui::Key::ArrowDown)
-						|| i.key_down(egui::Key::PageDown)
-				});
-				if user_scrolled_down {
-					self.await_scroll_down = false;
-				}
-
 				let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
 				let mut jumped_to_bottom = false;
 				if self.scroll_to_bottom_once {
 					self.scroll_to_bottom_once = false;
 					let max_y = (total_rows as f32 * row_height - list_inner.height()).max(0.0);
 					scroll_area = scroll_area.vertical_scroll_offset(max_y);
-					self.last_scroll_y = max_y;
 					jumped_to_bottom = true;
 				}
 
@@ -1766,18 +1914,12 @@ impl EcoMusic {
 					},
 				);
 
-				// 下部到達時の自動 +100 件ロード判定（一番下まで進んでロード時は新最下層へ追従）
+				// 下部到達時の自動 +100 件ロード判定（一番下まで進んでロード時は新最下層へ進み連続ロード）
 				let viewport_h = scroll_out.inner_rect.height();
 				let content_h = (visible_len as f32) * row_height;
 				let offset_y = scroll_out.state.offset.y;
 				let at_very_bottom =
 					content_h > viewport_h && (offset_y + viewport_h >= content_h - row_height * 1.5);
-				let dragged_down_at_bottom = at_very_bottom
-					&& list_ui.input(|i| i.pointer.primary_down() && i.pointer.delta().y > 0.5);
-				if !jumped_to_bottom && (offset_y > self.last_scroll_y + 1.0 || dragged_down_at_bottom) {
-					self.await_scroll_down = false;
-				}
-				self.last_scroll_y = offset_y;
 
 				let near_bottom = !search_active
 					&& visible_len > 0
@@ -1785,21 +1927,18 @@ impl EcoMusic {
 						|| (content_h > viewport_h
 							&& offset_y + viewport_h >= content_h - row_height * 4.0));
 
-				// ユーザーが上へスクロールしたら最下層追従を解除
+				// ユーザーが上へスクロールしたら最下層追従・連続ロードを解除
 				if self.loading_more
 					&& content_h > viewport_h
 					&& offset_y + viewport_h < content_h - row_height * 3.0
 				{
 					self.stick_to_bottom_on_append = false;
 				}
-				if !near_bottom {
-					self.await_scroll_down = false;
-				}
 				if self.next_cursor.is_some()
 					&& !self.loading_more
 					&& !self.busy
 					&& near_bottom
-					&& !self.await_scroll_down
+					&& !jumped_to_bottom
 				{
 					self.load_more(at_very_bottom);
 				}
@@ -1830,6 +1969,43 @@ fn paint_combo_top_left_bevel(p: &egui::Painter, rect: egui::Rect) {
 		egui::CornerRadius::ZERO,
 		theme::palette::BEVEL_LIGHT,
 	);
+}
+
+/// LCD 時刻行右端に配置する超コンパクトな赤 A / 青 B / × チップボタン。
+fn lcd_ab_chip(ui: &mut egui::Ui, label: &str, color: egui::Color32, tip: &str) -> egui::Response {
+	let galley = egui::WidgetText::from(
+		egui::RichText::new(label).monospace().size(11.0).color(color),
+	)
+	.into_galley(
+		ui,
+		Some(egui::TextWrapMode::Extend),
+		f32::INFINITY,
+		egui::TextStyle::Small,
+	);
+	let desired = egui::vec2((galley.size().x + 6.0).ceil(), (galley.size().y + 2.0).ceil());
+	let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+	if ui.is_rect_visible(rect) {
+		let r = theme::snap_rect(rect);
+		let bg = if resp.hovered() {
+			theme::palette::LCD_DIM
+		} else {
+			theme::palette::LCD_BG
+		};
+		ui.painter()
+			.rect_filled(r, egui::CornerRadius::ZERO, bg);
+		ui.painter().rect_stroke(
+			r,
+			egui::CornerRadius::ZERO,
+			egui::Stroke::new(1.0, color),
+			egui::StrokeKind::Inside,
+		);
+		let pos = egui::Pos2::new(
+			(r.center().x - galley.size().x * 0.5).floor(),
+			(r.center().y - galley.size().y * 0.5).floor(),
+		);
+		ui.painter().galley(pos, galley, color);
+	}
+	resp.on_hover_text(tip)
 }
 
 /// `zenity` または `kdialog` が導入されていればファイル選択ダイアログを開く（ゼロ常駐依存）。
@@ -1954,8 +2130,6 @@ mod tests {
 			load_more_thread: None,
 			stick_to_bottom_on_append: false,
 			scroll_to_bottom_once: false,
-			await_scroll_down: false,
-			last_scroll_y: 0.0,
 			search_query: String::new(),
 			search_case_sensitive: false,
 			search_error: None,
@@ -1978,6 +2152,9 @@ mod tests {
 			position: 12.0,
 			duration: 345.0,
 			scrub_pos: None,
+			ab_start: None,
+			ab_end: None,
+			ab_drag: None,
 			thumbnail: None,
 			thumbnail_key: None,
 			thumb_generation: 0,
@@ -2109,23 +2286,47 @@ mod tests {
 	}
 
 	#[test]
-	fn loaded_more_advances_to_new_bottom_when_triggered_at_bottom() {
+	fn loaded_more_advances_to_new_bottom_and_chains_next_load() {
 		let mut app = fixture(egui::Context::default(), 100);
 		app.stick_to_bottom_on_append = true;
 		app.loading_more = true;
 		let extra: Vec<Track> = (100..200)
 			.map(|i| Track::new(&format!("{i:011}"), format!("Track {i}")).unwrap())
 			.collect();
+		let remaining: Vec<Track> = (200..250)
+			.map(|i| Track::new(&format!("{i:011}"), format!("Track {i}")).unwrap())
+			.collect();
 		app.handle_event(EcoEvent::LoadedMore {
 			token: app.generation,
 			tracks: extra,
-			next_cursor: None,
-			total_hint: Some(200),
+			next_cursor: Some(PageCursor::Buffered { remaining }),
+			total_hint: Some(250),
 		});
 		assert_eq!(app.tracks.len(), 200);
-		assert!(!app.loading_more);
 		assert!(app.scroll_to_bottom_once);
-		assert!(app.await_scroll_down);
+		// 最下層から進んだ際は、続きがあれば自動的に次のロードも連鎖開始する
+		assert!(app.loading_more);
+		assert!(app.stick_to_bottom_on_append);
+		app.shutdown();
+	}
+
+	#[test]
+	fn ab_loop_points_enable_ab_repeat_and_normalize_order() {
+		let mut app = fixture(egui::Context::default(), 2);
+		app.playback_active = true;
+		app.duration = 200.0;
+		app.position = 80.0;
+		app.set_ab_point(true); // A = 80
+		assert_eq!(app.ab_start, Some(80.0));
+		assert_eq!(app.ab_end, None);
+		app.position = 40.0;
+		app.set_ab_point(false); // B = 40 < A -> 自動入替で A = 40, B = 80
+		assert_eq!(app.ab_start, Some(40.0));
+		assert_eq!(app.ab_end, Some(80.0));
+		assert_eq!(app.repeat, RepeatMode::AbLoop);
+		assert_eq!(app.active_ab_range(), Some((40.0, 80.0)));
+		app.clear_ab_points();
+		assert_eq!(app.active_ab_range(), None);
 	}
 
 	#[test]
@@ -2232,7 +2433,9 @@ mod tests {
 		for ppp in [1.0_f32, 2.0_f32] {
 			let ctx = egui::Context::default();
 			let mut app = fixture(ctx, 0);
-			app.repeat = RepeatMode::One;
+			app.repeat = RepeatMode::AbLoop;
+			app.ab_start = Some(95.0);
+			app.ab_end = Some(360.0);
 			app.url =
 				"https://www.youtube.com/playlist?list=PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu".into();
 			app.loaded_title = "A list of my favorite musics".into();

@@ -16,7 +16,27 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Icon, Window, WindowAttributes, WindowId};
+
+/// 16x16 ドット絵アイコン（RGBA 生データ 1024B）を最近傍補間 4x（64x64）でウィンドウアイコンへ変換する。
+const ICON_16X16_RGBA: &[u8; 16 * 16 * 4] = include_bytes!("../assets/icons/icon_16x16.rgba");
+
+fn build_window_icon() -> Option<Icon> {
+	const SRC: usize = 16;
+	const SCALE: usize = 4;
+	const DST: usize = SRC * SCALE;
+	let mut out = vec![0u8; DST * DST * 4];
+	for y in 0..DST {
+		let sy = y / SCALE;
+		for x in 0..DST {
+			let sx = x / SCALE;
+			let si = (sy * SRC + sx) * 4;
+			let di = (y * DST + x) * 4;
+			out[di..di + 4].copy_from_slice(&ICON_16X16_RGBA[si..si + 4]);
+		}
+	}
+	Icon::from_rgba(out, DST as u32, DST as u32).ok()
+}
 
 /// マウス移動・連続スクロールを最大 40fps へ間引き、CPU 負荷とチラつきを抑える。
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(25);
@@ -230,6 +250,7 @@ impl ApplicationHandler<UserEvent> for Runner {
 		}
 		let attrs = WindowAttributes::default()
 			.with_title("Eco Music")
+			.with_window_icon(build_window_icon())
 			.with_inner_size(LogicalSize::new(660.0_f64, 610.0_f64))
 			.with_min_inner_size(LogicalSize::new(460.0_f64, 470.0_f64));
 		let Ok(window) = event_loop.create_window(attrs) else {

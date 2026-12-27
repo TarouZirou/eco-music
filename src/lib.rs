@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod bookmarks;
+pub mod expr;
 pub mod extract;
 pub mod i18n;
 pub mod player;
