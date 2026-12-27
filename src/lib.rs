@@ -6,6 +6,7 @@ pub mod bookmarks;
 pub mod extract;
 pub mod i18n;
 pub mod player;
+pub mod search;
 pub mod settings;
 pub mod shuffle;
 pub mod thumbnail;
@@ -37,6 +38,18 @@ pub enum EcoEvent {
 		title: String,
 		tracks: Vec<extract::Track>,
 		is_single_track: bool,
+		next_cursor: Option<extract::PageCursor>,
+		total_hint: Option<usize>,
+	},
+	LoadedMore {
+		token: u64,
+		tracks: Vec<extract::Track>,
+		next_cursor: Option<extract::PageCursor>,
+		total_hint: Option<usize>,
+	},
+	LoadMoreError {
+		token: u64,
+		code: String,
 	},
 	LoadError(String),
 	Thumbnail {
