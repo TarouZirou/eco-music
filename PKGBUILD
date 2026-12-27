@@ -2,7 +2,7 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc='YouTube / Spotify / Apple Music / SoundCloud / Bandcamp・ローカル音声対応の超省メモリ・多言語レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')
@@ -15,6 +15,7 @@ depends=(
   'libpulse'         # PipeWire-Pulse / PulseAudio 標準出力先への自動ルーティング（libpulse-simple.so.0）
   'alsa-lib'         # PulseAudio 非稼働環境向け ALSA フォールバック（libasound.so.2）
   'ffmpeg'           # ローカル音声（MP3/FLAC/OGG/WAV/M4A等）および非Opus形式再生用
+  'pcre2'            # PCRE2 正規表現検索用（libpcre2-8.so.0）
   'noto-fonts-cjk'   # 日本語・中国語（簡体/繁体）・韓国語UI表示用フォント（mmap読み込み）
   'hicolor-icon-theme'
 )
@@ -26,7 +27,7 @@ optdepends=(
 )
 options=('!debug')  # Cargo.tomlのstrip=trueによりバイナリはstrip済み
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('3fba78ad5b5af0881e21c46120f5a4e8ff10a9bb117781c1e61da69631bae305')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"

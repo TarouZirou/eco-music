@@ -1,4 +1,4 @@
-# Eco Music 0.4.1
+# Eco Music 0.4.2
 
 YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp などの音楽共有サイト（単曲リンク・アルバム・再生リスト）およびローカル音声ファイル・フォルダに対応した、Linux / macOS / Windows / Android 用の超省メモリ音楽プレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中のアートワーク・サムネイルのみを 1 枚ずつ軽量表示します。
@@ -13,7 +13,7 @@ Google や各配信サービスの公式クライアントではありません�
 | 対応音源 | YouTube / YouTube Music / Spotify / Apple Music / SoundCloud / Bandcamp ほか `yt-dlp` 対応サイト全般（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（ドラッグ＆ドロップ対応） | YouTube / YouTube Music 再生リスト |
 | 再生エンジン | WebM/Opus は `libopus` で直接デコード、その他は `ffmpeg`。出力は Linux で PipeWire-Pulse/ALSA、macOS で CoreAudio、Windows で WASAPI | Media3 ExoPlayer（映像・字幕トラック無効） |
 | 即時再生＆次曲先読み | 音楽リンク貼り付け・ドロップで自動再生。次曲の URL 解決＋先頭 512 KiB（30〜60秒分）をバックグラウンドでプリロードし、次曲切替の読み込み待ちを 0 秒化 | 次曲の音声URL先行解決、Media3の連続キュー |
-| UI・操作 | 記号トランスポート（`▶` / `|◀` / `▶❚❚`・`❚❚` / `▶|` / `■`）、シャッフル記号、3段階リピート記号（No Repeat → Repeat → 1曲リピート）、インタラクティブシークバー、音量スライダー＆ミュート | アプリ内ボタン・通知・メディアボタン |
+| UI・操作 | 記号トランスポート（`▶` / `|◀` / `▶❚❚`・`❚❚` / `▶|` / `■`）、シャッフル記号、3段階リピート記号（No Repeat → Repeat → 1曲リピート）、インタラクティブシークバー、音量スライダー＆ミュート、PCRE2 正規表現検索、100件ずつのスクロール追加ロード | アプリ内ボタン・通知・メディアボタン |
 | 多言語対応 | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） | 日本語 |
 | サムネイル表示 | 再生中の1曲のみ（最大160×90・約57KiB、ローカルフォルダの `cover.jpg` 等にも対応） | 再生中の1曲のみ（`RGB_565`・約115KiB） |
 
@@ -29,6 +29,8 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 ## macOS・Windowsで起動
 
 リポジトリ直下で、Rust の安定版（1.95 以上）を使ってビルドします。ローカル再生には `ffmpeg` と曲の長さを取得する `ffprobe` を用意してください。リンクから再生する場合は `yt-dlp` と `curl` も必要です。
+
+正規表現検索には PCRE2 を使います。`pkg-config` でシステムのライブラリが見つからない場合は、Cargo が `pcre2-sys` に付属する C ソースからビルドします。
 
 ### macOS
 
@@ -67,7 +69,7 @@ macOS と Windows では `libopus` がなくても WebM/Opus を `ffmpeg` で再
 依存パッケージを導入します。
 
 ```sh
-sudo pacman -Syu --needed yt-dlp curl opus libpulse alsa-lib ffmpeg noto-fonts-cjk
+sudo pacman -Syu --needed yt-dlp curl opus libpulse alsa-lib ffmpeg pcre2 noto-fonts-cjk
 ```
 
 ソースから実行する場合（Rust 1.95以上）:
@@ -87,7 +89,7 @@ cargo build --release
 makepkg -si
 ```
 
-既に `eco-music-0.4.1-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.4.1-1-x86_64.pkg.tar.zst` でも導入できます。
+既に `eco-music-0.4.2-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.4.2-1-x86_64.pkg.tar.zst` でも導入できます。
 アプリケーションメニューの「Eco Music」から起動できます。バイナリは`/usr/bin/eco-music`、
 デスクトップエントリは`/usr/share/applications/dev.sapi.eco-music.desktop`に配置されます。
 

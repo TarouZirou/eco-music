@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 /// 無制限に取得するためのタイムアウト。旧実装の150秒は2000曲基準だった。
 pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
+/// 1 回のページロードで取得する件数（初期ロード・スクロール追加ロード共通）。
+pub const PAGE_SIZE: usize = 100;
 pub const YT_DLP: &str = "yt-dlp";
 
 #[derive(Debug)]
@@ -69,12 +71,43 @@ pub struct Track {
 	pub thumbnail: Option<Box<str>>,
 }
 
+/// 追加 100 件ロード用のページカーソル。
+#[derive(Debug, Clone)]
+pub enum PageCursor {
+	YouTubePlaylist {
+		url: String,
+		next_start: usize,
+	},
+	RemoteYtdlp {
+		url: String,
+		next_start: usize,
+	},
+	SpotifyPlaylist {
+		id: String,
+		token: String,
+		next_offset: usize,
+		total_count: Option<usize>,
+	},
+	Buffered {
+		remaining: Vec<Track>,
+	},
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedSource {
 	pub title: String,
 	pub canonical_url: String,
 	pub tracks: Vec<Track>,
 	pub is_single_track: bool,
+	pub next_cursor: Option<PageCursor>,
+	pub total_hint: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedPage {
+	pub tracks: Vec<Track>,
+	pub next_cursor: Option<PageCursor>,
+	pub total_hint: Option<usize>,
 }
 
 impl Track {
@@ -330,7 +363,7 @@ struct CompactLine {
 }
 
 /// 任意の音楽リンク（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）
-/// またはローカルファイル・フォルダから曲一覧を読み込む。
+/// またはローカルファイル・フォルダから先頭 `PAGE_SIZE`（100）件を読み込む。
 pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, ExtractError> {
 	let kind = urls::classify_input(value).map_err(ExtractError::Invalid)?;
 	#[cfg(any(target_os = "macos", windows))]
@@ -348,17 +381,11 @@ pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, Ext
 				canonical_url,
 				tracks: vec![track],
 				is_single_track: true,
+				next_cursor: None,
+				total_hint: Some(1),
 			})
 		}
-		InputKind::YouTubePlaylist(url) => {
-			let (title, tracks) = load_playlist(&url, cancel)?;
-			Ok(LoadedSource {
-				title,
-				canonical_url,
-				tracks,
-				is_single_track: false,
-			})
-		}
+		InputKind::YouTubePlaylist(url) => load_youtube_playlist_first_page(&url, cancel),
 		InputKind::Spotify { kind, id, .. } => load_spotify(kind, &id, canonical_url, cancel),
 		InputKind::AppleMusic {
 			is_single,
@@ -367,11 +394,188 @@ pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, Ext
 		} => load_apple_music(&canonical_url, is_single, song_id.as_deref(), cancel),
 		InputKind::RemoteAudio {
 			likely_single, ..
-		} => load_remote_ytdlp(&canonical_url, likely_single, cancel),
+		} => load_remote_ytdlp_first_page(&canonical_url, likely_single, cancel),
 	}
 }
 
-/// ローカルの単一音声ファイルまたはフォルダ（再帰）を読み込む。
+/// ページカーソルから次の `PAGE_SIZE`（100）件を追加読み込みする。
+pub fn load_next_page(cursor: PageCursor, cancel: &AtomicBool) -> Result<LoadedPage, ExtractError> {
+	match cursor {
+		PageCursor::YouTubePlaylist { url, next_start } => {
+			let end = next_start + PAGE_SIZE - 1;
+			let range = format!("{next_start}-{end}");
+			let mut cmd = tool(YT_DLP);
+			cmd
+				.args([
+					"--ignore-config",
+					"--flat-playlist",
+					"--lazy-playlist",
+					"--no-warnings",
+					"--skip-download",
+					"--ignore-errors",
+					"--socket-timeout",
+					"15",
+					"--retries",
+					"2",
+					"--playlist-items",
+					&range,
+					"--print",
+					r#"{"p":%(playlist_title|"")j,"i":%(id|"")j,"t":%(title|"")j,"a":%(availability|"")j}"#,
+					"--",
+				])
+				.arg(&url);
+			let (_, tracks, raw_count) =
+				run_streaming_playlist_allow_empty(&mut cmd, cancel, EXTRACT_TIMEOUT)?;
+			let next_cursor = (raw_count >= PAGE_SIZE).then(|| PageCursor::YouTubePlaylist {
+				url,
+				next_start: next_start + PAGE_SIZE,
+			});
+			Ok(LoadedPage {
+				tracks,
+				next_cursor,
+				total_hint: None,
+			})
+		}
+		PageCursor::RemoteYtdlp { url, next_start } => {
+			let end = next_start + PAGE_SIZE - 1;
+			let range = format!("{next_start}-{end}");
+			let mut cmd = tool(YT_DLP);
+			cmd
+				.args([
+					"--ignore-config",
+					"--flat-playlist",
+					"--lazy-playlist",
+					"--no-warnings",
+					"--skip-download",
+					"--ignore-errors",
+					"--socket-timeout",
+					"15",
+					"--retries",
+					"2",
+					"--playlist-items",
+					&range,
+					"--print",
+					r#"{"p":%(playlist_title|"")j,"i":%(id|"")j,"u":%(webpage_url|%(url|""))j,"t":%(title|"")j,"a":%(availability|"")j,"th":%(thumbnail|"")j}"#,
+					"--",
+				])
+				.arg(&url);
+			let (_, tracks, raw_count) =
+				run_streaming_playlist_allow_empty(&mut cmd, cancel, EXTRACT_TIMEOUT)?;
+			let next_cursor = (raw_count >= PAGE_SIZE).then(|| PageCursor::RemoteYtdlp {
+				url,
+				next_start: next_start + PAGE_SIZE,
+			});
+			Ok(LoadedPage {
+				tracks,
+				next_cursor,
+				total_hint: None,
+			})
+		}
+		PageCursor::SpotifyPlaylist {
+			id,
+			mut token,
+			next_offset,
+			total_count,
+		} => {
+			let page_res = fetch_spotify_playlist_page(&id, &token, next_offset, PAGE_SIZE, cancel);
+			let page = match page_res {
+				Ok(v) => v,
+				Err(ExtractError::Cancelled) => return Err(ExtractError::Cancelled),
+				Err(_) => {
+					// トークン期限切れ時は公開 Embed から匿名トークンを 1 度だけ再取得する
+					let embed_url = format!("https://open.spotify.com/embed/playlist/{id}");
+					let html = fetch_public_html(&embed_url, cancel)?;
+					let next_json = extract_spotify_next_data(&html)?;
+					let refreshed = next_json
+						.pointer("/props/pageProps/state/settings/session/accessToken")
+						.and_then(|v| v.as_str())
+						.filter(|s| !s.is_empty())
+						.ok_or(ExtractError::Failed("Spotify トークンを再取得できませんでした。"))?;
+					token = refreshed.to_owned();
+					fetch_spotify_playlist_page(&id, &token, next_offset, PAGE_SIZE, cancel)?
+				}
+			};
+			let total = page.total_count.or(total_count);
+			let advanced = next_offset + page.raw_len;
+			let has_more = page.raw_len > 0 && total.is_none_or(|tc| advanced < tc);
+			Ok(LoadedPage {
+				tracks: page.tracks,
+				next_cursor: has_more.then_some(PageCursor::SpotifyPlaylist {
+					id,
+					token,
+					next_offset: advanced,
+					total_count: total,
+				}),
+				total_hint: total,
+			})
+		}
+		PageCursor::Buffered { mut remaining } => {
+			let take_n = remaining.len().min(PAGE_SIZE);
+			let tail = remaining.split_off(take_n);
+			let next_cursor = (!tail.is_empty()).then_some(PageCursor::Buffered { remaining: tail });
+			Ok(LoadedPage {
+				tracks: remaining,
+				next_cursor,
+				total_hint: None,
+			})
+		}
+	}
+}
+
+fn split_initial_page(mut all: Vec<Track>) -> (Vec<Track>, Option<PageCursor>, Option<usize>) {
+	let total = all.len();
+	if total <= PAGE_SIZE {
+		return (all, None, Some(total));
+	}
+	let remaining = all.split_off(PAGE_SIZE);
+	(
+		all,
+		Some(PageCursor::Buffered { remaining }),
+		Some(total),
+	)
+}
+
+fn load_youtube_playlist_first_page(
+	url: &str,
+	cancel: &AtomicBool,
+) -> Result<LoadedSource, ExtractError> {
+	let range = format!("1-{PAGE_SIZE}");
+	let mut cmd = tool(YT_DLP);
+	cmd
+		.args([
+			"--ignore-config",
+			"--flat-playlist",
+			"--lazy-playlist",
+			"--no-warnings",
+			"--skip-download",
+			"--ignore-errors",
+			"--socket-timeout",
+			"15",
+			"--retries",
+			"2",
+			"--playlist-items",
+			&range,
+			"--print",
+			r#"{"p":%(playlist_title|"")j,"i":%(id|"")j,"t":%(title|"")j,"a":%(availability|"")j}"#,
+			"--",
+		])
+		.arg(url);
+	let (title, tracks, raw_count) = run_streaming_playlist_with_raw(&mut cmd, cancel, EXTRACT_TIMEOUT)?;
+	let next_cursor = (raw_count >= PAGE_SIZE).then(|| PageCursor::YouTubePlaylist {
+		url: url.to_owned(),
+		next_start: PAGE_SIZE + 1,
+	});
+	Ok(LoadedSource {
+		title,
+		canonical_url: url.to_owned(),
+		tracks,
+		is_single_track: false,
+		next_cursor,
+		total_hint: None,
+	})
+}
+
+/// ローカルの単一音声ファイルまたはフォルダ（再帰）を読み込む（100件ずつ遅延表示）。
 pub fn load_local_path(path: &Path, canonical_url: String) -> Result<LoadedSource, ExtractError> {
 	if path.is_file() {
 		if !urls::is_audio_file(path) {
@@ -387,6 +591,8 @@ pub fn load_local_path(path: &Path, canonical_url: String) -> Result<LoadedSourc
 			canonical_url,
 			tracks: vec![track],
 			is_single_track: true,
+			next_cursor: None,
+			total_hint: Some(1),
 		});
 	}
 	if !path.is_dir() {
@@ -403,14 +609,14 @@ pub fn load_local_path(path: &Path, canonical_url: String) -> Result<LoadedSourc
 		));
 	}
 	let root_cover = find_folder_cover(path);
-	let mut tracks = Vec::with_capacity(files.len());
+	let mut all_tracks = Vec::with_capacity(files.len());
 	for f in files {
 		let title = file_stem_title(&f);
 		let thumb = f
 			.parent()
 			.and_then(find_folder_cover)
 			.or_else(|| root_cover.clone());
-		tracks.push(Track::from_local_file(f, title, thumb));
+		all_tracks.push(Track::from_local_file(f, title, thumb));
 	}
 	let dir_title = path
 		.file_name()
@@ -418,11 +624,14 @@ pub fn load_local_path(path: &Path, canonical_url: String) -> Result<LoadedSourc
 		.filter(|s| !s.is_empty())
 		.unwrap_or("Local Folder")
 		.to_owned();
+	let (tracks, next_cursor, total_hint) = split_initial_page(all_tracks);
 	Ok(LoadedSource {
 		title: dir_title,
 		canonical_url,
 		tracks,
 		is_single_track: false,
+		next_cursor,
+		total_hint,
 	})
 }
 
@@ -472,12 +681,13 @@ fn collect_audio_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 	}
 }
 
-/// 汎用 HTTPS 音楽サイト（SoundCloud / Bandcamp / Niconico / Mixcloud / Vimeo 等）を yt-dlp で取得する。
-fn load_remote_ytdlp(
+/// 汎用 HTTPS 音楽サイト（SoundCloud / Bandcamp / Niconico / Mixcloud / Vimeo 等）の先頭 100 件を取得する。
+fn load_remote_ytdlp_first_page(
 	url: &str,
 	likely_single: bool,
 	cancel: &AtomicBool,
 ) -> Result<LoadedSource, ExtractError> {
+	let range = format!("1-{PAGE_SIZE}");
 	let mut cmd = tool(YT_DLP);
 	cmd
 		.args([
@@ -491,23 +701,31 @@ fn load_remote_ytdlp(
 			"15",
 			"--retries",
 			"2",
+			"--playlist-items",
+			&range,
 			"--print",
 			r#"{"p":%(playlist_title|"")j,"i":%(id|"")j,"u":%(webpage_url|%(url|""))j,"t":%(title|"")j,"a":%(availability|"")j,"th":%(thumbnail|"")j}"#,
 			"--",
 		])
 		.arg(url);
-	let (title, tracks) = run_streaming_playlist(&mut cmd, cancel, EXTRACT_TIMEOUT)?;
-	let is_single_track = tracks.len() == 1 && likely_single;
+	let (title, tracks, raw_count) = run_streaming_playlist_with_raw(&mut cmd, cancel, EXTRACT_TIMEOUT)?;
+	let is_single_track = tracks.len() == 1 && likely_single && raw_count == 1;
 	let final_title = if title == "Playlist" && tracks.len() == 1 {
 		tracks[0].title.as_ref().to_owned()
 	} else {
 		title
 	};
+	let next_cursor = (!is_single_track && raw_count >= PAGE_SIZE).then(|| PageCursor::RemoteYtdlp {
+		url: url.to_owned(),
+		next_start: PAGE_SIZE + 1,
+	});
 	Ok(LoadedSource {
 		title: final_title,
 		canonical_url: url.to_owned(),
 		tracks,
 		is_single_track,
+		next_cursor,
+		total_hint: None,
 	})
 }
 
@@ -536,10 +754,9 @@ fn fetch_public_html(url: &str, cancel: &AtomicBool) -> Result<String, ExtractEr
 const SPOTIFY_PATHFINDER_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 const SPOTIFY_FETCH_PLAYLIST_HASH: &str =
 	"73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d";
-const SPOTIFY_PAGE_LIMIT: usize = 300;
 
-/// Spotify 公開 Embed から匿名トークンを取得し、プレイリストは Pathfinder GraphQL で
-/// 100 曲上限を超えて全件ページネーション取得する（失敗時は Embed 100 件へフォールバック）。
+/// Spotify 公開 Embed から匿名トークンを取得し、プレイリストは先頭 100 件を高速取得した上で
+/// 続きの 100 件ずつをスクロール時にオンデマンド取得できる `PageCursor::SpotifyPlaylist` を返す。
 fn load_spotify(
 	kind: SpotifyKind,
 	id: &str,
@@ -560,10 +777,23 @@ fn load_spotify(
 			.pointer("/props/pageProps/state/settings/session/accessToken")
 			.and_then(|v| v.as_str())
 			.filter(|s| !s.is_empty())
-		&& let Ok(full) =
-			load_spotify_playlist_paginated(id, token, canonical_url.clone(), cancel)
+		&& let Ok(page) = fetch_spotify_playlist_page(id, token, 0, PAGE_SIZE, cancel)
+		&& !page.tracks.is_empty()
 	{
-		return Ok(full);
+		let has_more = page.raw_len > 0 && page.total_count.is_none_or(|tc| page.raw_len < tc);
+		return Ok(LoadedSource {
+			title: page.title.unwrap_or_else(|| "Spotify Playlist".to_owned()),
+			canonical_url,
+			tracks: page.tracks,
+			is_single_track: false,
+			next_cursor: has_more.then(|| PageCursor::SpotifyPlaylist {
+				id: id.to_owned(),
+				token: token.to_owned(),
+				next_offset: page.raw_len,
+				total_count: page.total_count,
+			}),
+			total_hint: page.total_count,
+		});
 	}
 
 	parse_spotify_next_data(&next_json, kind == SpotifyKind::Track, canonical_url)
@@ -599,87 +829,79 @@ fn post_spotify_pathfinder(
 	run_extractor(&mut cmd, cancel, Duration::from_secs(20))
 }
 
-fn load_spotify_playlist_paginated(
+struct SpotifyPage {
+	title: Option<String>,
+	tracks: Vec<Track>,
+	raw_len: usize,
+	total_count: Option<usize>,
+}
+
+fn fetch_spotify_playlist_page(
 	id: &str,
 	token: &str,
-	canonical_url: String,
+	offset: usize,
+	limit: usize,
 	cancel: &AtomicBool,
-) -> Result<LoadedSource, ExtractError> {
-	let mut offset = 0usize;
-	let mut title: Option<String> = None;
-	let mut tracks = Vec::new();
-	let mut total_count: Option<usize> = None;
-
-	loop {
-		if cancel.load(Ordering::Relaxed) {
-			return Err(ExtractError::Cancelled);
-		}
-		let payload = serde_json::json!({
-			"variables": {
-				"uri": format!("spotify:playlist:{id}"),
-				"offset": offset,
-				"limit": SPOTIFY_PAGE_LIMIT,
-				"enableWatchFeedEntrypoint": false
-			},
-			"operationName": "fetchPlaylist",
-			"extensions": {
-				"persistedQuery": {
-					"version": 1,
-					"sha256Hash": SPOTIFY_FETCH_PLAYLIST_HASH
-				}
+) -> Result<SpotifyPage, ExtractError> {
+	if cancel.load(Ordering::Relaxed) {
+		return Err(ExtractError::Cancelled);
+	}
+	let payload = serde_json::json!({
+		"variables": {
+			"uri": format!("spotify:playlist:{id}"),
+			"offset": offset,
+			"limit": limit,
+			"enableWatchFeedEntrypoint": false
+		},
+		"operationName": "fetchPlaylist",
+		"extensions": {
+			"persistedQuery": {
+				"version": 1,
+				"sha256Hash": SPOTIFY_FETCH_PLAYLIST_HASH
 			}
-		})
-		.to_string();
-		let raw = post_spotify_pathfinder(token, &payload, cancel)?;
-		let page: serde_json::Value = serde_json::from_str(&raw)
-			.map_err(|_| ExtractError::Failed("Spotify プレイリストの応答解析に失敗しました。"))?;
-		let Some(pl) = page.pointer("/data/playlistV2") else {
-			return Err(ExtractError::Failed(
-				"Spotify プレイリストの全件取得に対応していません。",
-			));
-		};
-		if title.is_none()
-			&& let Some(n) = pl
-				.get("name")
-				.and_then(|v| v.as_str())
-				.map(str::trim)
-				.filter(|s| !s.is_empty())
-		{
-			title = Some(n.to_owned());
 		}
-		let Some(content) = pl.get("content") else {
-			break;
-		};
-		if total_count.is_none()
-			&& let Some(tc) = content.get("totalCount").and_then(|v| v.as_u64())
-		{
-			total_count = Some(tc as usize);
-			tracks.reserve((tc as usize).min(10_000));
-		}
-		let Some(items) = content.get("items").and_then(|v| v.as_array()) else {
-			break;
-		};
-		let page_len = items.len();
-		for entry in items {
-			parse_spotify_pathfinder_item(entry, &mut tracks);
-		}
-		offset += page_len;
-		if page_len == 0 || total_count.is_some_and(|tc| offset >= tc) {
-			break;
-		}
-	}
-
-	if tracks.is_empty() {
+	})
+	.to_string();
+	let raw = post_spotify_pathfinder(token, &payload, cancel)?;
+	let page: serde_json::Value = serde_json::from_str(&raw)
+		.map_err(|_| ExtractError::Failed("Spotify プレイリストの応答解析に失敗しました。"))?;
+	let Some(pl) = page.pointer("/data/playlistV2") else {
 		return Err(ExtractError::Failed(
-			"Spotify から再生可能な曲を取得できませんでした。",
+			"Spotify プレイリストの取得に失敗しました。",
 		));
+	};
+	let title = pl
+		.get("name")
+		.and_then(|v| v.as_str())
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned);
+	let Some(content) = pl.get("content") else {
+		return Ok(SpotifyPage {
+			title,
+			tracks: Vec::new(),
+			raw_len: 0,
+			total_count: None,
+		});
+	};
+	let total_count = content
+		.get("totalCount")
+		.and_then(|v| v.as_u64())
+		.map(|v| v as usize);
+	let items = content
+		.get("items")
+		.and_then(|v| v.as_array())
+		.map(Vec::as_slice)
+		.unwrap_or(&[]);
+	let mut tracks = Vec::with_capacity(items.len());
+	for entry in items {
+		parse_spotify_pathfinder_item(entry, &mut tracks);
 	}
-	tracks.shrink_to_fit();
-	Ok(LoadedSource {
-		title: title.unwrap_or_else(|| "Spotify Playlist".to_owned()),
-		canonical_url,
-		is_single_track: false,
+	Ok(SpotifyPage {
+		title,
 		tracks,
+		raw_len: items.len(),
+		total_count,
 	})
 }
 
@@ -860,11 +1082,15 @@ fn parse_spotify_next_data(
 			"Spotify から再生可能な曲を取得できませんでした。",
 		));
 	}
+	let single = is_single || tracks.len() == 1;
+	let (first_page, next_cursor, total_hint) = split_initial_page(tracks);
 	Ok(LoadedSource {
 		title,
 		canonical_url,
-		is_single_track: is_single || tracks.len() == 1,
-		tracks,
+		is_single_track: single,
+		tracks: first_page,
+		next_cursor,
+		total_hint,
 	})
 }
 
@@ -1023,11 +1249,15 @@ pub fn parse_apple_music_html(
 		));
 	}
 	let title = album_title.unwrap_or_else(|| tracks[0].title.as_ref().to_owned());
+	let single = is_single || tracks.len() == 1;
+	let (first_page, next_cursor, total_hint) = split_initial_page(tracks);
 	Ok(LoadedSource {
 		title,
 		canonical_url,
-		is_single_track: is_single || tracks.len() == 1,
-		tracks,
+		is_single_track: single,
+		tracks: first_page,
+		next_cursor,
+		total_hint,
 	})
 }
 
@@ -1188,6 +1418,29 @@ fn run_streaming_playlist(
 	cancel: &AtomicBool,
 	timeout: Duration,
 ) -> Result<(String, Vec<Track>), ExtractError> {
+	let (title, tracks, _) = run_streaming_playlist_with_raw(cmd, cancel, timeout)?;
+	Ok((title, tracks))
+}
+
+fn run_streaming_playlist_with_raw(
+	cmd: &mut Command,
+	cancel: &AtomicBool,
+	timeout: Duration,
+) -> Result<(String, Vec<Track>, usize), ExtractError> {
+	let (title, tracks, raw_count) = run_streaming_playlist_allow_empty(cmd, cancel, timeout)?;
+	if tracks.is_empty() {
+		return Err(ExtractError::Failed(
+			"再生可能な曲がありません。非公開リスト・ログイン必須の曲は未対応です。",
+		));
+	}
+	Ok((title, tracks, raw_count))
+}
+
+fn run_streaming_playlist_allow_empty(
+	cmd: &mut Command,
+	cancel: &AtomicBool,
+	timeout: Duration,
+) -> Result<(String, Vec<Track>, usize), ExtractError> {
 	cmd
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -1209,15 +1462,21 @@ fn run_streaming_playlist(
 		let mut line = String::new();
 		let mut playlist_title: Option<String> = None;
 		let mut tracks = Vec::new();
+		let mut raw_lines = 0usize;
 		loop {
 			line.clear();
 			match reader.read_line(&mut line) {
 				Ok(0) | Err(_) => break,
-				Ok(_) => push_compact_line(&line, &mut playlist_title, &mut tracks),
+				Ok(_) => {
+					if !line.trim().is_empty() {
+						raw_lines += 1;
+					}
+					push_compact_line(&line, &mut playlist_title, &mut tracks);
+				}
 			}
 		}
 		tracks.shrink_to_fit();
-		(playlist_title, tracks)
+		(playlist_title, tracks, raw_lines)
 	});
 	// stderrは破棄するが、パイプが詰まらないよう少量バッファで読み切る
 	let err_thread = std::thread::spawn(move || {
@@ -1254,21 +1513,17 @@ fn run_streaming_playlist(
 		std::thread::sleep(Duration::from_millis(50));
 	};
 	group.terminate(true);
-	let (playlist_title, tracks) = out_thread.join().unwrap_or_default();
+	let (playlist_title, tracks, raw_lines) = out_thread.join().unwrap_or_default();
 	let _ = err_thread.join();
-	if !status.success() && tracks.is_empty() {
+	if !status.success() && tracks.is_empty() && raw_lines == 0 {
 		return Err(ExtractError::Failed(
 			"再生リストを取得できません。公開設定・通信・yt-dlpの更新を確認してください。",
-		));
-	}
-	if tracks.is_empty() {
-		return Err(ExtractError::Failed(
-			"再生可能な曲がありません。非公開リスト・ログイン必須の曲は未対応です。",
 		));
 	}
 	Ok((
 		playlist_title.unwrap_or_else(|| "Playlist".to_owned()),
 		tracks,
+		raw_lines,
 	))
 }
 
@@ -1554,6 +1809,22 @@ mod tests {
 		assert_eq!(&*loaded.tracks[0].title, "01_first");
 		assert_eq!(&*loaded.tracks[1].title, "02_second");
 		std::fs::remove_dir_all(&dir).ok();
+	}
+
+	#[test]
+	fn buffered_page_cursor_loads_100_at_a_time() {
+		let all: Vec<Track> = (0..250)
+			.map(|i| Track::new(&format!("{i:011}"), format!("Song {i}")).unwrap())
+			.collect();
+		let (p1, cur1, total) = split_initial_page(all);
+		assert_eq!(p1.len(), PAGE_SIZE);
+		assert_eq!(total, Some(250));
+		let p2 = load_next_page(cur1.unwrap(), &AtomicBool::new(false)).unwrap();
+		assert_eq!(p2.tracks.len(), PAGE_SIZE);
+		assert_eq!(&*p2.tracks[0].title, "Song 100");
+		let p3 = load_next_page(p2.next_cursor.unwrap(), &AtomicBool::new(false)).unwrap();
+		assert_eq!(p3.tracks.len(), 50);
+		assert!(p3.next_cursor.is_none());
 	}
 
 	#[test]

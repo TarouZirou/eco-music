@@ -8,10 +8,11 @@ pub mod theme;
 use eco_music::EcoEvent;
 use eco_music::audio::{self, AudioEngine};
 use eco_music::bookmarks::{self, Bookmark};
-use eco_music::extract::{self, Track};
+use eco_music::extract::{self, PageCursor, Track};
 use eco_music::i18n::{Lang, Strings};
 #[cfg(unix)]
 use eco_music::player::{self, PlayerHandle};
+use eco_music::search::SearchRegex;
 use eco_music::settings::{self, RepeatMode, Settings};
 use eco_music::shuffle;
 use eco_music::thumbnail;
@@ -29,6 +30,7 @@ enum StatusState {
 	Ready,
 	MissingTools,
 	Loading,
+	LoadingMore,
 	FetchingAudio,
 	#[cfg(unix)]
 	StartingPlayer,
@@ -72,6 +74,20 @@ pub struct EcoMusic {
 	bookmark_sel: usize,
 	url: String,
 	tracks: Vec<Track>,
+	next_cursor: Option<PageCursor>,
+	total_hint: Option<usize>,
+	loading_more: bool,
+	load_more_cancel: Arc<AtomicBool>,
+	load_more_thread: Option<std::thread::JoinHandle<()>>,
+	stick_to_bottom_on_append: bool,
+	scroll_to_bottom_once: bool,
+	await_scroll_down: bool,
+	last_scroll_y: f32,
+	search_query: String,
+	search_case_sensitive: bool,
+	search_error: Option<String>,
+	filtered_indices: Vec<usize>,
+	filter_dirty: bool,
 	loaded_url: String,
 	loaded_title: String,
 	shuffle: bool,
@@ -127,6 +143,20 @@ impl EcoMusic {
 			bookmark_sel: usize::MAX,
 			url: String::new(),
 			tracks: Vec::new(),
+			next_cursor: None,
+			total_hint: None,
+			loading_more: false,
+			load_more_cancel: Arc::new(AtomicBool::new(false)),
+			load_more_thread: None,
+			stick_to_bottom_on_append: false,
+			scroll_to_bottom_once: false,
+			await_scroll_down: false,
+			last_scroll_y: 0.0,
+			search_query: String::new(),
+			search_case_sensitive: false,
+			search_error: None,
+			filtered_indices: Vec::new(),
+			filter_dirty: false,
 			loaded_url: String::new(),
 			loaded_title: String::new(),
 			shuffle: cfg.shuffle,
@@ -173,6 +203,7 @@ impl EcoMusic {
 			StatusState::Ready => tr.status_ready.to_owned(),
 			StatusState::MissingTools => tr.status_missing_tools.to_owned(),
 			StatusState::Loading => tr.status_loading.to_owned(),
+			StatusState::LoadingMore => tr.status_loading_more.to_owned(),
 			StatusState::FetchingAudio => tr.status_fetching_audio.to_owned(),
 			#[cfg(unix)]
 			StatusState::StartingPlayer => tr.status_starting_player.to_owned(),
@@ -223,9 +254,13 @@ impl EcoMusic {
 
 	pub fn shutdown(&mut self) {
 		self.cancel.store(true, Ordering::SeqCst);
+		self.load_more_cancel.store(true, Ordering::SeqCst);
 		self.thumb_cancel.store(true, Ordering::SeqCst);
 		self.stop_player();
 		if let Some(thread) = self.extraction_thread.take() {
+			let _ = thread.join();
+		}
+		if let Some(thread) = self.load_more_thread.take() {
 			let _ = thread.join();
 		}
 		if let Some(thread) = self.thumb_thread.take() {
@@ -307,10 +342,21 @@ impl EcoMusic {
 		// 単曲リンク・単一ローカルファイルは自動的に即時再生する
 		self.autoplay_after_load = autoplay || kind.is_single_track();
 		self.busy = true;
+		self.loading_more = false;
+		self.load_more_cancel.store(true, Ordering::SeqCst);
+		self.next_cursor = None;
+		self.total_hint = None;
+		self.stick_to_bottom_on_append = false;
+		self.scroll_to_bottom_once = false;
+		self.await_scroll_down = false;
+		self.last_scroll_y = 0.0;
 		self.generation += 1;
 		let token = self.generation;
 		self.status = StatusState::Loading;
 		if let Some(thread) = self.extraction_thread.take() {
+			let _ = thread.join();
+		}
+		if let Some(thread) = self.load_more_thread.take() {
 			let _ = thread.join();
 		}
 		self.cancel.store(false, Ordering::SeqCst);
@@ -324,22 +370,90 @@ impl EcoMusic {
 					title: loaded.title,
 					tracks: loaded.tracks,
 					is_single_track: loaded.is_single_track,
+					next_cursor: loaded.next_cursor,
+					total_hint: loaded.total_hint,
 				},
-				Err(e) => {
-					let code = match e {
-						extract::ExtractError::NotFound => "__NOT_FOUND__",
-						extract::ExtractError::Cancelled => "__CANCELLED__",
-						extract::ExtractError::Timeout => "__TIMEOUT__",
-						extract::ExtractError::Invalid(_) => "__INVALID__",
-						extract::ExtractError::Failed(_) => "__FAILED__",
-					};
-					EcoEvent::LoadError(code.to_owned())
-				}
+				Err(e) => EcoEvent::LoadError(extract_error_code(&e).to_owned()),
 			};
 			if tx.send(event).is_ok() {
 				wake();
 			}
 		}));
+	}
+
+	/// 次の 100 件をバックグラウンドで追加読み込みする。
+	fn load_more(&mut self, at_bottom: bool) {
+		if self.busy || self.loading_more {
+			return;
+		}
+		let Some(cursor) = self.next_cursor.take() else {
+			return;
+		};
+		self.loading_more = true;
+		self.stick_to_bottom_on_append = at_bottom;
+		if !self.playback_active {
+			self.status = StatusState::LoadingMore;
+		}
+		if self
+			.load_more_thread
+			.as_ref()
+			.is_some_and(std::thread::JoinHandle::is_finished)
+			&& let Some(h) = self.load_more_thread.take()
+		{
+			let _ = h.join();
+		}
+		let cancel = Arc::new(AtomicBool::new(false));
+		self.load_more_cancel = Arc::clone(&cancel);
+		let token = self.generation;
+		let tx = self.event_tx.clone();
+		let wake = self.wake.clone();
+		self.load_more_thread = Some(std::thread::spawn(move || {
+			let event = match extract::load_next_page(cursor, &cancel) {
+				Ok(page) => EcoEvent::LoadedMore {
+					token,
+					tracks: page.tracks,
+					next_cursor: page.next_cursor,
+					total_hint: page.total_hint,
+				},
+				Err(e) => EcoEvent::LoadMoreError {
+					token,
+					code: extract_error_code(&e).to_owned(),
+				},
+			};
+			if tx.send(event).is_ok() {
+				wake();
+			}
+		}));
+	}
+
+	/// 検索クエリ（PCRE 正規表現）が有効な場合に一致インデックスを再計算する。
+	fn ensure_filter_up_to_date(&mut self) {
+		if !self.filter_dirty {
+			return;
+		}
+		self.filter_dirty = false;
+		self.filtered_indices.clear();
+		self.search_error = None;
+		let q = self.search_query.trim();
+		if q.is_empty() {
+			return;
+		}
+		match SearchRegex::compile(q, self.search_case_sensitive) {
+			Ok(re) => {
+				for (i, track) in self.tracks.iter().enumerate() {
+					if re.is_match(&track.title) {
+						self.filtered_indices.push(i);
+					}
+				}
+			}
+			Err(err) => {
+				self.search_error = Some(err);
+			}
+		}
+	}
+
+	fn is_search_active(&self) -> bool {
+		!self.search_query.trim().is_empty()
 	}
 
 	fn open_local_dialog(&mut self) {
@@ -369,15 +483,24 @@ impl EcoMusic {
 	}
 
 	/// 再生順 `(queue_indices, start_index)` を組み立てる。
-	/// シャッフル OFF 時は全曲を元の順序で保持し、`start_index = selected` から開始するため
-	/// `n` 番目の次は必ず `n + 1` 番目、前へは `n - 1` 番目へ進む。
-	fn build_queue_order(&self, selected: bool) -> (Vec<usize>, usize) {
-		let selected_index = match (selected, self.selected) {
-			(true, Some(i)) if i < self.tracks.len() => Some(i),
+	/// - 検索フィルタ適用中なら一致曲のみを対象に再生する。
+	/// - シャッフル OFF 時は元の順序を保持して `start_index` から開始するため、`n` 番目の次は必ず `n + 1` 番目へ進む。
+	fn build_queue_order(&mut self, selected: bool) -> (Vec<usize>, usize) {
+		self.ensure_filter_up_to_date();
+		let pool: Vec<usize> = if self.is_search_active() && self.search_error.is_none() {
+			self.filtered_indices.clone()
+		} else {
+			(0..self.tracks.len()).collect()
+		};
+		if pool.is_empty() {
+			return (Vec::new(), 0);
+		}
+		let sel_pos = match (selected, self.selected) {
+			(true, Some(real_idx)) => pool.iter().position(|&idx| idx == real_idx),
 			_ => None,
 		};
 		if !self.shuffle {
-			return ((0..self.tracks.len()).collect(), selected_index.unwrap_or(0));
+			return (pool, sel_pos.unwrap_or(0));
 		}
 		let mut rng = rand::rngs::StdRng::seed_from_u64(
 			std::time::SystemTime::now()
@@ -385,7 +508,8 @@ impl EcoMusic {
 				.map(|d| d.as_nanos() as u64)
 				.unwrap_or(0),
 		);
-		let order = shuffle::ordered_indices(self.tracks.len(), true, selected_index, &mut rng);
+		let perm = shuffle::ordered_indices(pool.len(), true, sel_pos, &mut rng);
+		let order = perm.into_iter().map(|i| pool[i]).collect();
 		(order, 0)
 	}
 
@@ -706,6 +830,8 @@ impl EcoMusic {
 				title,
 				tracks,
 				is_single_track,
+				next_cursor,
+				total_hint,
 			} => {
 				self.busy = false;
 				if token != self.generation {
@@ -714,7 +840,13 @@ impl EcoMusic {
 				self.loaded_url = url;
 				self.loaded_title = title.clone();
 				self.tracks = tracks;
+				self.next_cursor = next_cursor;
+				self.total_hint = total_hint;
 				self.selected = None;
+				self.filter_dirty = true;
+				self.stick_to_bottom_on_append = false;
+				self.scroll_to_bottom_once = false;
+				self.await_scroll_down = false;
 				self.status = StatusState::Loaded {
 					title,
 					count: self.tracks.len(),
@@ -723,6 +855,56 @@ impl EcoMusic {
 				if self.autoplay_after_load || is_single_track {
 					self.autoplay_after_load = false;
 					self.play(false);
+				}
+			}
+			EcoEvent::LoadedMore {
+				token,
+				tracks,
+				next_cursor,
+				total_hint,
+			} => {
+				self.loading_more = false;
+				if token != self.generation {
+					return;
+				}
+				let added = tracks.len();
+				self.tracks.extend(tracks);
+				self.next_cursor = next_cursor;
+				if total_hint.is_some() {
+					self.total_hint = total_hint;
+				}
+				if added > 0 {
+					self.filter_dirty = true;
+					// 一番下まで進んでロードした場合は、とどまらずに新しい最下層へ進める
+					if self.stick_to_bottom_on_append {
+						self.scroll_to_bottom_once = true;
+						self.await_scroll_down = true;
+					}
+				}
+				self.stick_to_bottom_on_append = false;
+				if !self.playback_active {
+					self.status = StatusState::Loaded {
+						title: self.loaded_title.clone(),
+						count: self.tracks.len(),
+					};
+				}
+				eco_music::trim_heap();
+			}
+			EcoEvent::LoadMoreError { token, code } => {
+				self.loading_more = false;
+				self.stick_to_bottom_on_append = false;
+				if token != self.generation {
+					return;
+				}
+				if !self.playback_active {
+					self.status = match code.as_str() {
+						"__NOT_FOUND__" => StatusState::ErrorNotFound,
+						"__CANCELLED__" => StatusState::ErrorCancelled,
+						"__TIMEOUT__" => StatusState::ErrorTimeout,
+						"__INVALID__" => StatusState::ErrorInvalidInput,
+						"__FAILED__" => StatusState::ErrorLoadFailed,
+						_ => StatusState::Raw(code),
+					};
 				}
 			}
 			EcoEvent::Thumbnail { token, key, image } => {
@@ -1197,6 +1379,10 @@ impl EcoMusic {
 				bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					let info = if self.tracks.is_empty() {
 						tr.header_idle.to_owned()
+					} else if let Some(total) = self.total_hint.filter(|&t| t > self.tracks.len()) {
+						format!("{}/{}{}", self.tracks.len(), total, tr.tracks_suffix)
+					} else if self.next_cursor.is_some() {
+						format!("{}+{}", self.tracks.len(), tr.tracks_suffix)
 					} else {
 						format!("{}{}", self.tracks.len(), tr.tracks_suffix)
 					};
@@ -1326,7 +1512,141 @@ impl EcoMusic {
 					}
 				});
 
-				// クラシック凹白リストボックス（奇数・偶数ゼブラ＋濃紺選択バー）
+				// 検索バー（PCRE 正規表現 + 大文字小文字切替 Aa + クリア × + 一致件数）
+				self.ensure_filter_up_to_date();
+				let tr = self.tr();
+				let search_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).ceil();
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+					let has_query = !self.search_query.is_empty();
+					let has_more_btn = has_query && self.next_cursor.is_some() && !self.loading_more;
+					let right_reserved = 84.0
+						+ if has_query { 28.0 } else { 0.0 }
+						+ if has_more_btn { 44.0 } else { 0.0 };
+					let box_w = (ui.available_width() - right_reserved).max(72.0).floor();
+					let (s_rect, _) =
+						ui.allocate_exact_size(egui::vec2(box_w, search_h), egui::Sense::hover());
+					let s_rect = theme::snap_rect(s_rect);
+					let s_fill = if self.search_error.is_some() {
+						egui::Color32::from_rgb(0xFF, 0xEC, 0xEC)
+					} else {
+						theme::palette::WELL_BG
+					};
+					theme::paint_sunken_bevel(ui.painter(), s_rect, s_fill);
+					let s_inner = s_rect.shrink2(egui::vec2(4.0, 2.0));
+					let mut s_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(s_inner)
+							.layout(egui::Layout::left_to_right(egui::Align::Center)),
+					);
+					s_ui.set_clip_rect(s_inner);
+					let s_resp = s_ui.add(
+						egui::TextEdit::singleline(&mut self.search_query)
+							.frame(egui::Frame::NONE)
+							.hint_text(tr.search_hint)
+							.desired_width(s_inner.width()),
+					);
+					if s_resp.changed() {
+						self.filter_dirty = true;
+					}
+
+					// 大文字・小文字区別トグル（Aa）
+					let (aa_rect, aa_resp) = ui.allocate_exact_size(
+						egui::vec2(26.0, search_h),
+						egui::Sense::click(),
+					);
+					let aa_sunken = self.search_case_sensitive || aa_resp.is_pointer_button_down_on();
+					let aa_fill = if self.search_case_sensitive {
+						theme::palette::BEVEL_INNER_LIGHT
+					} else if aa_resp.hovered() {
+						theme::palette::BG_HOVER
+					} else {
+						theme::palette::BG
+					};
+					if aa_sunken {
+						theme::paint_sunken_bevel(ui.painter(), aa_rect, aa_fill);
+					} else {
+						theme::paint_raised_bevel(ui.painter(), aa_rect, aa_fill);
+					}
+					let aa_col = if self.search_case_sensitive {
+						theme::palette::HEADER_BG
+					} else {
+						theme::palette::TEXT
+					};
+					let aa_galley = egui::WidgetText::from(
+						egui::RichText::new("Aa").monospace().color(aa_col),
+					)
+					.into_galley(
+						ui,
+						Some(egui::TextWrapMode::Extend),
+						f32::INFINITY,
+						egui::TextStyle::Button,
+					);
+					let ar = theme::snap_rect(aa_rect);
+					let shift = if aa_sunken { 1.0 } else { 0.0 };
+					ui.painter().galley(
+						egui::Pos2::new(
+							(ar.center().x - aa_galley.size().x * 0.5).floor() + shift,
+							(ar.center().y - aa_galley.size().y * 0.5).floor() + shift,
+						),
+						aa_galley,
+						aa_col,
+					);
+					if aa_resp.on_hover_text(tr.tip_case_sensitive).clicked() {
+						self.search_case_sensitive = !self.search_case_sensitive;
+						self.filter_dirty = true;
+					}
+
+					if has_query
+						&& theme::bevel_button(ui, "×")
+							.on_hover_text(tr.tip_clear_search)
+							.clicked()
+					{
+						self.search_query.clear();
+						self.filter_dirty = true;
+					}
+
+					// 一致件数または PCRE 構文エラー表示
+					if let Some(err) = &self.search_error {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new("ERR")
+									.monospace()
+									.color(egui::Color32::from_rgb(0xB0, 0x18, 0x18)),
+							)
+							.selectable(false),
+						)
+						.on_hover_text(err);
+					} else if self.is_search_active() {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(format!(
+									"{}/{}",
+									self.filtered_indices.len(),
+									self.tracks.len()
+								))
+								.monospace()
+								.color(theme::palette::TEXT_MUTED),
+							)
+							.selectable(false),
+						);
+						if has_more_btn && theme::bevel_button(ui, "+100").clicked() {
+							self.load_more(false);
+						}
+					} else {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new("PCRE")
+									.monospace()
+									.color(theme::palette::TEXT_MUTED),
+							)
+							.selectable(false),
+						);
+					}
+				});
+
+				// クラシック凹白リストボックス（奇数・偶数ゼブラ＋濃紺選択バー＋最下部100件自動追加ロード）
+				self.ensure_filter_up_to_date();
 				let list_avail = ui.available_size();
 				let list_size =
 					egui::vec2(list_avail.x.max(40.0).floor(), list_avail.y.max(24.0).floor());
@@ -1343,13 +1663,90 @@ impl EcoMusic {
 				list_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
 				let row_height = (list_ui.text_style_height(&egui::TextStyle::Body) + 4.0).ceil();
+				let search_active = self.is_search_active();
+				let visible_len = if search_active {
+					if self.search_error.is_some() {
+						0
+					} else {
+						self.filtered_indices.len()
+					}
+				} else {
+					self.tracks.len()
+				};
+				let total_rows = visible_len + usize::from(self.loading_more);
+
+				// 下方向スクロール入力（ホイール下・ドラッグ・Down/PageDown）を検知
+				let user_scrolled_down = list_ui.input(|i| {
+					i.smooth_scroll_delta.y < -0.5
+						|| i.events.iter().any(|e| {
+							matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y < 0.0)
+						})
+						|| i.key_down(egui::Key::ArrowDown)
+						|| i.key_down(egui::Key::PageDown)
+				});
+				if user_scrolled_down {
+					self.await_scroll_down = false;
+				}
+
+				let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+				let mut jumped_to_bottom = false;
+				if self.scroll_to_bottom_once {
+					self.scroll_to_bottom_once = false;
+					let max_y = (total_rows as f32 * row_height - list_inner.height()).max(0.0);
+					scroll_area = scroll_area.vertical_scroll_offset(max_y);
+					self.last_scroll_y = max_y;
+					jumped_to_bottom = true;
+				}
+
 				let selected = self.selected;
-				egui::ScrollArea::vertical()
-					.auto_shrink([false, false])
-					.show_rows(&mut list_ui, row_height, self.tracks.len(), |ui, range| {
+				let mut last_visible_row = 0usize;
+				let loading_label = self.tr().status_loading_more;
+				let scroll_out = scroll_area.show_rows(
+					&mut list_ui,
+					row_height,
+					total_rows,
+					|ui, range| {
+						last_visible_row = range.end;
 						let row_w = ui.available_width().max(20.0).floor();
-						for i in range {
-							let is_selected = selected == Some(i);
+						for vis_i in range {
+							if vis_i >= visible_len {
+								// 追加ロード中プレースホルダ行
+								let (row_rect, _) = ui.allocate_exact_size(
+									egui::vec2(row_w, row_height),
+									egui::Sense::hover(),
+								);
+								if ui.is_rect_visible(row_rect) {
+									let r = theme::snap_rect(row_rect);
+									ui.painter().rect_filled(
+										r,
+										egui::CornerRadius::ZERO,
+										theme::palette::WELL_ALT,
+									);
+									let galley = egui::WidgetText::from(
+										egui::RichText::new(loading_label)
+											.color(theme::palette::TEXT_MUTED),
+									)
+									.into_galley(
+										ui,
+										Some(egui::TextWrapMode::Truncate),
+										(r.width() - 8.0).max(10.0),
+										egui::TextStyle::Body,
+									);
+									let ty = (r.center().y - galley.size().y * 0.5).floor();
+									ui.painter().galley(
+										egui::Pos2::new(r.min.x + 4.0, ty),
+										galley,
+										theme::palette::TEXT_MUTED,
+									);
+								}
+								continue;
+							}
+							let real_i = if search_active {
+								self.filtered_indices[vis_i]
+							} else {
+								vis_i
+							};
+							let is_selected = selected == Some(real_i);
 							let (row_rect, response) = ui.allocate_exact_size(
 								egui::vec2(row_w, row_height),
 								egui::Sense::click(),
@@ -1358,7 +1755,7 @@ impl EcoMusic {
 								let r = theme::snap_rect(row_rect);
 								let bg = if is_selected {
 									theme::palette::SEL_BG
-								} else if i % 2 == 1 {
+								} else if vis_i % 2 == 1 {
 									theme::palette::WELL_ALT
 								} else {
 									theme::palette::WELL_BG
@@ -1370,7 +1767,7 @@ impl EcoMusic {
 								};
 								ui.painter().rect_filled(r, egui::CornerRadius::ZERO, bg);
 								let galley = egui::WidgetText::from(
-									egui::RichText::new(&*self.tracks[i].title).color(fg),
+									egui::RichText::new(&*self.tracks[real_i].title).color(fg),
 								)
 								.into_galley(
 									ui,
@@ -1383,16 +1780,65 @@ impl EcoMusic {
 									.galley(egui::Pos2::new(r.min.x + 4.0, ty), galley, fg);
 							}
 							if response.clicked() {
-								self.selected = Some(i);
+								self.selected = Some(real_i);
 							}
 							if response.double_clicked() {
-								self.selected = Some(i);
+								self.selected = Some(real_i);
 								play_selected = true;
 							}
 						}
-					});
+					},
+				);
+
+				// 下部到達時の自動 +100 件ロード判定（一番下まで進んでロード時は新最下層へ追従）
+				let viewport_h = scroll_out.inner_rect.height();
+				let content_h = (visible_len as f32) * row_height;
+				let offset_y = scroll_out.state.offset.y;
+				let at_very_bottom =
+					content_h > viewport_h && (offset_y + viewport_h >= content_h - row_height * 1.5);
+				let dragged_down_at_bottom = at_very_bottom
+					&& list_ui.input(|i| i.pointer.primary_down() && i.pointer.delta().y > 0.5);
+				if !jumped_to_bottom && (offset_y > self.last_scroll_y + 1.0 || dragged_down_at_bottom) {
+					self.await_scroll_down = false;
+				}
+				self.last_scroll_y = offset_y;
+
+				let near_bottom = !search_active
+					&& visible_len > 0
+					&& (last_visible_row + 5 >= visible_len
+						|| (content_h > viewport_h
+							&& offset_y + viewport_h >= content_h - row_height * 4.0));
+
+				// ユーザーが上へスクロールしたら最下層追従を解除
+				if self.loading_more
+					&& content_h > viewport_h
+					&& offset_y + viewport_h < content_h - row_height * 3.0
+				{
+					self.stick_to_bottom_on_append = false;
+				}
+				if !near_bottom {
+					self.await_scroll_down = false;
+				}
+				if self.next_cursor.is_some()
+					&& !self.loading_more
+					&& !self.busy
+					&& near_bottom
+					&& !self.await_scroll_down
+				{
+					self.load_more(at_very_bottom);
+				}
 			});
 		play_selected
+	}
+}
+
+fn extract_error_code(e: &extract::ExtractError) -> &'static str {
+	match e {
+		extract::ExtractError::NotFound => "__NOT_FOUND__",
+		extract::ExtractError::Cancelled => "__CANCELLED__",
+		extract::ExtractError::Timeout => "__TIMEOUT__",
+		extract::ExtractError::Invalid(_) => "__INVALID__",
+		extract::ExtractError::Failed(_) => "__FAILED__",
 	}
 }
 
@@ -1543,6 +1989,20 @@ mod tests {
 					Track::new(&id, format!("Track {i}: {title}")).unwrap()
 				})
 				.collect(),
+			next_cursor: None,
+			total_hint: None,
+			loading_more: false,
+			load_more_cancel: Arc::new(AtomicBool::new(false)),
+			load_more_thread: None,
+			stick_to_bottom_on_append: false,
+			scroll_to_bottom_once: false,
+			await_scroll_down: false,
+			last_scroll_y: 0.0,
+			search_query: String::new(),
+			search_case_sensitive: false,
+			search_error: None,
+			filtered_indices: Vec::new(),
+			filter_dirty: false,
 			loaded_url: String::new(),
 			loaded_title: title.clone(),
 			shuffle: true,
@@ -1684,8 +2144,52 @@ mod tests {
 			title: "Replacement".into(),
 			tracks: vec![],
 			is_single_track: false,
+			next_cursor: None,
+			total_hint: Some(0),
 		});
 		assert_eq!(app.selected, None);
+	}
+
+	#[test]
+	fn loaded_more_advances_to_new_bottom_when_triggered_at_bottom() {
+		let mut app = fixture(egui::Context::default(), 100);
+		app.stick_to_bottom_on_append = true;
+		app.loading_more = true;
+		let extra: Vec<Track> = (100..200)
+			.map(|i| Track::new(&format!("{i:011}"), format!("Track {i}")).unwrap())
+			.collect();
+		app.handle_event(EcoEvent::LoadedMore {
+			token: app.generation,
+			tracks: extra,
+			next_cursor: None,
+			total_hint: Some(200),
+		});
+		assert_eq!(app.tracks.len(), 200);
+		assert!(!app.loading_more);
+		assert!(app.scroll_to_bottom_once);
+		assert!(app.await_scroll_down);
+	}
+
+	#[test]
+	fn pcre_search_filters_tracks_and_builds_filtered_queue() {
+		let mut app = fixture(egui::Context::default(), 0);
+		app.tracks = [
+			("11111111111", "Steve Reich - Four Organs"),
+			("22222222222", "Steve Reich - Four Organs (Live)"),
+			("33333333333", "Camel - Nimrodel"),
+		]
+		.into_iter()
+		.map(|(id, t)| Track::new(id, t).unwrap())
+		.collect();
+		app.shuffle = false;
+		app.search_query = r"^(?!.*Live).*Organs|Camel".into();
+		app.filter_dirty = true;
+		app.ensure_filter_up_to_date();
+		assert!(app.search_error.is_none());
+		assert_eq!(app.filtered_indices, vec![0, 2]);
+		let (order, start) = app.build_queue_order(false);
+		assert_eq!(order, vec![0, 2]);
+		assert_eq!(start, 0);
 	}
 
 	#[test]

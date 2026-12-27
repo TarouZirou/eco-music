@@ -12,6 +12,8 @@
 | CPAL 0.16 (macOS / Windows) | Apache-2.0 | https://github.com/RustAudio/cpal |
 | rfd 0.15 (macOS / Windows) | MIT | https://github.com/PolyMeilex/rfd |
 | command-group 5 (Windows) | Apache-2.0 OR MIT | https://github.com/watchexec/command-group |
+| pcre2 / pcre2-sys 0.2 (macOS / Windows) | Unlicense OR MIT | https://github.com/BurntSushi/rust-pcre2 |
+| PCRE2 | BSD-3-Clause | https://github.com/PCRE2Project/pcre2 |
 | wayland-client / wayland-backend 0.31 / 0.3 | MIT | https://github.com/Smithay/wayland-rs |
 | raw-window-handle 0.6 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/raw-window-handle |
 | zune-jpeg / zune-core 0.5 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |

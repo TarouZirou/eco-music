@@ -8,6 +8,8 @@ pub mod i18n;
 #[cfg(unix)]
 pub mod player;
 mod process;
+#[cfg_attr(any(target_os = "macos", windows), path = "search_desktop.rs")]
+pub mod search;
 pub mod settings;
 pub mod shuffle;
 mod storage;
@@ -41,6 +43,18 @@ pub enum EcoEvent {
 		title: String,
 		tracks: Vec<extract::Track>,
 		is_single_track: bool,
+		next_cursor: Option<extract::PageCursor>,
+		total_hint: Option<usize>,
+	},
+	LoadedMore {
+		token: u64,
+		tracks: Vec<extract::Track>,
+		next_cursor: Option<extract::PageCursor>,
+		total_hint: Option<usize>,
+	},
+	LoadMoreError {
+		token: u64,
+		code: String,
 	},
 	LoadError(String),
 	Thumbnail {

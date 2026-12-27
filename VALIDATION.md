@@ -1,4 +1,16 @@
-# 検証記録 — Eco Music 0.4.1
+# 検証記録 — Eco Music 0.4.2
+
+## 0.4.2 遅延 100 件ページング・PCRE2 正規表現検索の実装と検証記録
+
+- **100 件ずつの段階ロード＆最下層追従スクロール（`src/extract.rs`, `src/ui/mod.rs`）**:
+  - YouTube / SoundCloud / Bandcamp（`yt-dlp --playlist-items`）・Spotify（Pathfinder `offset`/`limit=100`）・Apple Music・ローカルフォルダすべてで初回は先頭 100 件のみを高速読み込み（巨大リストでも 1〜3 秒で表示開始）。
+  - リスト下部へ到達すると次の 100 件をバックグラウンドで自動取得し、一番下まで進んだ状態で追加ロードされた場合は元の位置にとどまらず新しい最下層へ自動追従。さらに下方向スクロール／ドラッグすることで次の 100 件を連続読み込み可能。
+- **PCRE2 正規表現検索（`src/search.rs`, `src/ui/mod.rs`, `src/i18n.rs`）**:
+  - `libpcre2-8.so.0` を `dlopen` で動的ロード（追加クレート依存 0・バイナリ肥大 0、`libpcre2-8` 未導入環境のみ POSIX ERE へフォールバック）。
+  - 先読み/否定先読み `(?=...)` `(?!...)`・非キャプチャ `(?:...)`・インラインフラグ `(?i)`・`\d`/`\w`/`\b`・後方参照 `\1`・Unicode 特性 `\p{Hiragana}`/`\p{Cyrillic}`/`\p{Hangul}` に完全対応。大文字小文字切替（`Aa`）・クリア（`×`）・一致件数・構文エラー表示・検索結果のみの絞り込み再生・検索中の `+100` 追加読込にも対応。全 9 言語翻訳済み。
+- **検証**:
+  - `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
+  - `cargo test --release --locked --offline`: **64 件通過**（PCRE2 先読み/後方参照/Unicode 特性テスト、100 件ページカーソルテスト、最下層追従スクロールテスト、PCRE 検索絞り込み再生テストを含む）。
 
 ## 0.4.1 不具合修正・機能追加と実機検証記録
 
