@@ -3,6 +3,11 @@ import XCTest
 @testable import EcoMusic
 
 final class LocalPlayerTests: XCTestCase {
+    func testAppDeclaresAudioBackgroundMode() throws {
+        let modes = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])
+        XCTAssertEqual(modes, ["audio"])
+    }
+
     /// 1秒の無音 PCM をテスト専用の WAV に書き出す。
     private func silentWAV(in directory: URL, name: String) throws -> URL {
         let url = directory.appendingPathComponent(name)

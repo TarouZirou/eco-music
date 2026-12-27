@@ -30,7 +30,11 @@ struct YouTubePlayer: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
+        // バックグラウンド再生は端末内の音声だけ。非表示中の読み込み完了・再開も止める。
+        guard context.coordinator.playbackEnabled != active else { return }
+        context.coordinator.playbackEnabled = active
         if !active { view.pauseAllMediaPlayback() }
+        view.setAllMediaPlaybackSuspended(!active)
     }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
@@ -100,6 +104,7 @@ struct YouTubePlayer: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         @Binding var status: String
+        var playbackEnabled: Bool?
         init(status: Binding<String>) { _status = status }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {

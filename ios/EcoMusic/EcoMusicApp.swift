@@ -101,9 +101,6 @@ private struct LibraryView: View {
             }
         }
         .onChange(of: input) { _, _ in problem = nil }
-        .onChange(of: phase) { _, newPhase in
-            if newPhase == .background { local.pause() }
-        }
         .onAppear {
             guard !hasLaunched else { return }
             hasLaunched = true
