@@ -20,6 +20,6 @@ pkgbase = eco-music
 	optdepends = mpv: libopus未使用環境でのフォールバック再生用
 	options = !debug
 	source = eco-music-0.4.0.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v0.4.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = af4ce2a12e10fc48b1c3595c1fca0c4b85149db5d48aa302b3c6c0bdd6d2c038
 
 pkgname = eco-music
