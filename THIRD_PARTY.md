@@ -21,6 +21,10 @@
 | yt-dlp (external, not bundled) | Unlicense; distributions may include differently licensed dependencies | https://github.com/yt-dlp/yt-dlp |
 | curl (external, not bundled) | curl (MIT/X derivate) | https://curl.se/ |
 
+## iPadOS (Swift) アプリ
+
+SwiftUI、AVFoundation、WebKit を使用します。YouTube のリンクを開く時に [YouTube IFrame Player API](https://developers.google.com/youtube/iframe_api_reference) を読み込みます。プレーヤー本体は同梱しません。アプリアイコンは本リポジトリの Android 版 `ic_music.xml` を使っています。
+
 ## Android (Java) アプリ
 
 | Dependency | License | Source |
