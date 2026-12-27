@@ -45,31 +45,65 @@ impl ChunkedHttpsStream {
 		cancel: Arc<AtomicBool>,
 		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
 	) -> Self {
+		Self::start_with_prefix(
+			url,
+			user_agent,
+			ip_family,
+			content_length,
+			Vec::new(),
+			false,
+			cancel,
+			on_buffering,
+		)
+	}
+
+	/// 既にプリロード済みの先頭チャンク（最大 512 KiB）を初期投入して 0ms で再生開始する。
+	#[allow(clippy::too_many_arguments)]
+	pub fn start_with_prefix(
+		url: String,
+		user_agent: Option<String>,
+		ip_family: IpFamily,
+		content_length: Option<u64>,
+		prefix: Vec<u8>,
+		prefix_eof: bool,
+		cancel: Arc<AtomicBool>,
+		on_buffering: Option<Box<dyn Fn(bool) + Send>>,
+	) -> Self {
+		let initial_offset = prefix.len() as u64;
+		let already_eof =
+			prefix_eof || content_length.is_some_and(|total| initial_offset >= total);
+		let mut deque = VecDeque::with_capacity(prefix.len().max(512 * 1024));
+		deque.extend(prefix);
 		let shared = Arc::new((
 			Mutex::new(SharedBuffer {
-				bytes: VecDeque::with_capacity(512 * 1024),
-				eof: false,
+				bytes: deque,
+				eof: already_eof,
 				error: false,
 				buffering: false,
 			}),
 			Condvar::new(),
 		));
-		let shared_w = Arc::clone(&shared);
-		let cancel_w = Arc::clone(&cancel);
-		let worker = std::thread::spawn(move || {
-			fetch_loop(
-				&url,
-				user_agent.as_deref(),
-				ip_family,
-				content_length,
-				&shared_w,
-				&cancel_w,
-			);
-		});
+		let worker = if already_eof {
+			None
+		} else {
+			let shared_w = Arc::clone(&shared);
+			let cancel_w = Arc::clone(&cancel);
+			Some(std::thread::spawn(move || {
+				fetch_loop(
+					&url,
+					user_agent.as_deref(),
+					ip_family,
+					content_length,
+					initial_offset,
+					&shared_w,
+					&cancel_w,
+				);
+			}))
+		};
 		Self {
 			shared,
 			cancel,
-			worker: Some(worker),
+			worker,
 			on_buffering,
 			was_buffering: false,
 		}
@@ -79,6 +113,43 @@ impl ChunkedHttpsStream {
 		self.cancel.store(true, Ordering::SeqCst);
 		self.shared.1.notify_all();
 	}
+}
+
+/// 次曲の 0ms 再生切替用: 先頭 1 チャンク（最大 512 KiB ≒ 30〜60 秒分）を事前取得する。
+pub fn fetch_initial_chunk(
+	url: &str,
+	user_agent: Option<&str>,
+	ip_family: IpFamily,
+	content_length: Option<u64>,
+	cancel: &AtomicBool,
+) -> Option<(Vec<u8>, bool)> {
+	if cancel.load(Ordering::Relaxed) || url.is_empty() {
+		return None;
+	}
+	let end = match content_length {
+		Some(total) if total > 0 => (CHUNK_BYTES - 1).min(total - 1),
+		_ => CHUNK_BYTES - 1,
+	};
+	let expected_len = end + 1;
+	for attempt in 0..=1 {
+		if cancel.load(Ordering::Relaxed) {
+			return None;
+		}
+		match fetch_range_chunk(url, user_agent, ip_family, 0, end, cancel) {
+			Ok(data) if !data.is_empty() => {
+				let received = data.len() as u64;
+				let hit_eof =
+					received < expected_len || content_length.is_some_and(|total| received >= total);
+				return Some((data, hit_eof));
+			}
+			Ok(_) | Err(FetchErr::Cancelled) | Err(FetchErr::RangeEnd) => return None,
+			Err(FetchErr::Transient) if attempt == 0 => {
+				std::thread::sleep(Duration::from_millis(200));
+			}
+			Err(FetchErr::Transient) => return None,
+		}
+	}
+	None
 }
 
 impl Read for ChunkedHttpsStream {
@@ -151,11 +222,12 @@ fn fetch_loop(
 	user_agent: Option<&str>,
 	ip_family: IpFamily,
 	content_length: Option<u64>,
+	initial_offset: u64,
 	shared: &(Mutex<SharedBuffer>, Condvar),
 	cancel: &AtomicBool,
 ) {
 	let (lock, cv) = shared;
-	let mut offset = 0u64;
+	let mut offset = initial_offset;
 	loop {
 		if cancel.load(Ordering::Relaxed) {
 			break;

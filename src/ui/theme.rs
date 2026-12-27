@@ -232,53 +232,6 @@ pub fn bevel_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
 	response
 }
 
-/// クラシック 13×13 凹チェックボックス。
-pub fn legacy_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
-	let box_size = 13.0;
-	let gap = 6.0;
-	let galley = WidgetText::from(label).into_galley(
-		ui,
-		Some(egui::TextWrapMode::Truncate),
-		(ui.available_width() - box_size - gap).max(20.0),
-		egui::TextStyle::Body,
-	);
-	let height = galley.size().y.max(box_size).ceil() + 2.0;
-	let width = (box_size + gap + galley.size().x).ceil();
-	let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-	if response.clicked() {
-		*checked = !*checked;
-		response.mark_changed();
-	}
-	if ui.is_rect_visible(rect) {
-		let r = snap_rect(rect);
-		let by = (r.center().y - box_size * 0.5).floor();
-		let box_rect = Rect::from_min_size(Pos2::new(r.min.x, by), Vec2::splat(box_size));
-		let box_fill = if response.is_pointer_button_down_on() {
-			palette::BG
-		} else {
-			palette::WELL_BG
-		};
-		paint_sunken_bevel(ui.painter(), box_rect, box_fill);
-		if *checked {
-			// 1px ステップのピクセルパーフェクト・チェックマーク
-			let px = box_rect.min.x + 3.0;
-			let py = box_rect.min.y + 6.0;
-			let p = ui.painter();
-			fill_px(p, px, py, px + 1.0, py + 2.0, palette::TEXT);
-			fill_px(p, px + 1.0, py + 1.0, px + 2.0, py + 3.0, palette::TEXT);
-			fill_px(p, px + 2.0, py + 2.0, px + 3.0, py + 4.0, palette::TEXT);
-			fill_px(p, px + 3.0, py + 1.0, px + 4.0, py + 3.0, palette::TEXT);
-			fill_px(p, px + 4.0, py, px + 5.0, py + 2.0, palette::TEXT);
-			fill_px(p, px + 5.0, py - 1.0, px + 6.0, py + 1.0, palette::TEXT);
-			fill_px(p, px + 6.0, py - 2.0, px + 7.0, py, palette::TEXT);
-		}
-		let ty = (r.center().y - galley.size().y * 0.5).floor();
-		ui.painter()
-			.galley(Pos2::new(r.min.x + box_size + gap, ty), galley, palette::TEXT);
-	}
-	response
-}
-
 /// クラシック LCD セグメント進捗バー（幅いっぱい、高さ 9px）。
 pub fn lcd_progress_bar(ui: &mut Ui, fraction: f32) {
 	let width = ui.available_width().max(24.0).floor();
@@ -309,6 +262,329 @@ pub fn lcd_progress_bar(ui: &mut Ui, fraction: f32) {
 		fill_px(p, x, inner_y0, seg_x1, inner_y1, color);
 		x += 5.0;
 	}
+}
+
+/// トランスポート・モード切替・音量用のベクタ／ピクセル記号アイコン。
+/// フォント欠落（□豆腐）を起こさず 1x / 1.5x / 2x の全解像度で鮮明に描画する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+	/// ▶（再生・最初から開始）
+	Play,
+	/// |◀（前の曲）
+	Prev,
+	/// ▶❚❚（再生/一時停止トグル — 停止・一時停止中表示、Play とは明確に別記号）
+	PlayPause,
+	/// ❚❚（一時停止 — 再生中表示、Play とは明確に別記号）
+	Pause,
+	/// ▶|（次の曲）
+	Next,
+	/// ■（停止）
+	Stop,
+	/// 交差矢印（Spotify / YouTube Music 風シャッフル記号）
+	Shuffle,
+	/// ループ矢印（リピート OFF / 全曲リピート）
+	Repeat,
+	/// ループ矢印＋「1」（1曲リピート）
+	RepeatOne,
+	/// スピーカー（音量オン）
+	VolumeHigh,
+	/// スピーカー＋×（ミュート）
+	VolumeMuted,
+}
+
+/// 記号アイコン付きクラシック 3D ベベルボタン。
+/// `active == true` の場合は押下済み凹スタイル＋濃紺アクセント＋下部ドットで ON 状態を明示する。
+pub fn icon_button(
+	ui: &mut Ui,
+	icon: Icon,
+	active: bool,
+	size: Vec2,
+	tooltip: &str,
+) -> Response {
+	let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+	if ui.is_rect_visible(rect) {
+		let enabled = ui.is_enabled();
+		let pressed = enabled && response.is_pointer_button_down_on();
+		let hovered = enabled && response.hovered();
+		let sunken = pressed || active;
+		let fill = if pressed {
+			palette::BG_ACTIVE
+		} else if active {
+			palette::BEVEL_INNER_LIGHT
+		} else if hovered {
+			palette::BG_HOVER
+		} else {
+			palette::BG
+		};
+		if sunken {
+			paint_sunken_bevel(ui.painter(), rect, fill);
+		} else {
+			paint_raised_bevel(ui.painter(), rect, fill);
+		}
+		let r = snap_rect(rect);
+		let shift = if sunken { Vec2::splat(1.0) } else { Vec2::ZERO };
+		let active_lift = if active { -1.0 } else { 0.0 };
+		let center = Pos2::new(
+			r.center().x.floor() + shift.x,
+			r.center().y.floor() + shift.y + active_lift,
+		);
+		if enabled {
+			let col = if active {
+				palette::HEADER_BG
+			} else {
+				palette::TEXT
+			};
+			paint_icon(ui.painter(), icon, center, col);
+			// Spotify / YouTube Music 風のアクティブ状態インジケータ点
+			if active {
+				fill_px(
+					ui.painter(),
+					r.center().x.floor() - 2.0,
+					r.max.y - 3.0,
+					r.center().x.floor() + 2.0,
+					r.max.y - 2.0,
+					palette::HEADER_BG,
+				);
+			}
+		} else {
+			paint_icon(
+				ui.painter(),
+				icon,
+				center + Vec2::splat(1.0),
+				palette::BEVEL_LIGHT,
+			);
+			paint_icon(ui.painter(), icon, center, palette::TEXT_DISABLED);
+		}
+	}
+	response.on_hover_text(tooltip)
+}
+
+fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
+	let stroke = Stroke::new(1.5, col);
+	match icon {
+		Icon::Play => {
+			// ▶
+			let pts = vec![
+				Pos2::new(c.x - 4.0, c.y - 5.5),
+				Pos2::new(c.x + 5.5, c.y),
+				Pos2::new(c.x - 4.0, c.y + 5.5),
+			];
+			p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+		}
+		Icon::Prev => {
+			// |◀
+			fill_px(p, c.x - 5.5, c.y - 5.0, c.x - 3.5, c.y + 5.0, col);
+			let pts = vec![
+				Pos2::new(c.x + 5.0, c.y - 5.0),
+				Pos2::new(c.x - 2.5, c.y),
+				Pos2::new(c.x + 5.0, c.y + 5.0),
+			];
+			p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+		}
+		Icon::PlayPause => {
+			// ▶❚❚（再生ボタン ▶ とは明確に別記号）
+			let tri = vec![
+				Pos2::new(c.x - 7.0, c.y - 4.5),
+				Pos2::new(c.x - 0.5, c.y),
+				Pos2::new(c.x - 7.0, c.y + 4.5),
+			];
+			p.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
+			fill_px(p, c.x + 1.5, c.y - 4.5, c.x + 3.5, c.y + 4.5, col);
+			fill_px(p, c.x + 5.0, c.y - 4.5, c.x + 7.0, c.y + 4.5, col);
+		}
+		Icon::Pause => {
+			// ❚❚
+			fill_px(p, c.x - 4.5, c.y - 5.0, c.x - 1.5, c.y + 5.0, col);
+			fill_px(p, c.x + 1.5, c.y - 5.0, c.x + 4.5, c.y + 5.0, col);
+		}
+		Icon::Next => {
+			// ▶|
+			let pts = vec![
+				Pos2::new(c.x - 5.0, c.y - 5.0),
+				Pos2::new(c.x + 2.5, c.y),
+				Pos2::new(c.x - 5.0, c.y + 5.0),
+			];
+			p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+			fill_px(p, c.x + 3.5, c.y - 5.0, c.x + 5.5, c.y + 5.0, col);
+		}
+		Icon::Stop => {
+			// ■
+			fill_px(p, c.x - 4.5, c.y - 4.5, c.x + 4.5, c.y + 4.5, col);
+		}
+		Icon::Shuffle => {
+			// Spotify / YouTube Music 風の交差矢印
+			p.line_segment(
+				[Pos2::new(c.x - 6.5, c.y - 3.5), Pos2::new(c.x - 2.5, c.y - 3.5)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x - 2.5, c.y - 3.5), Pos2::new(c.x + 2.0, c.y + 3.5)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x + 2.0, c.y + 3.5), Pos2::new(c.x + 5.0, c.y + 3.5)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x - 6.5, c.y + 3.5), Pos2::new(c.x - 2.5, c.y + 3.5)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x - 2.5, c.y + 3.5), Pos2::new(c.x + 2.0, c.y - 3.5)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x + 2.0, c.y - 3.5), Pos2::new(c.x + 5.0, c.y - 3.5)],
+				stroke,
+			);
+			// 右上・右下の矢じり
+			let top_head = vec![
+				Pos2::new(c.x + 3.5, c.y - 6.0),
+				Pos2::new(c.x + 7.0, c.y - 3.5),
+				Pos2::new(c.x + 3.5, c.y - 1.0),
+			];
+			let bot_head = vec![
+				Pos2::new(c.x + 3.5, c.y + 1.0),
+				Pos2::new(c.x + 7.0, c.y + 3.5),
+				Pos2::new(c.x + 3.5, c.y + 6.0),
+			];
+			p.add(egui::Shape::convex_polygon(top_head, col, Stroke::NONE));
+			p.add(egui::Shape::convex_polygon(bot_head, col, Stroke::NONE));
+		}
+		Icon::Repeat | Icon::RepeatOne => {
+			// Spotify / YouTube Music 風の循環矢印ループ
+			let y_top = c.y - 4.0;
+			let y_bot = c.y + 4.0;
+			let x_l = c.x - 6.0;
+			let x_r = c.x + 6.0;
+			// 上辺（左→右）と左縦立ち上がり
+			p.line_segment([Pos2::new(x_l, c.y - 0.5), Pos2::new(x_l, y_top)], stroke);
+			p.line_segment([Pos2::new(x_l, y_top), Pos2::new(x_r - 2.0, y_top)], stroke);
+			let top_head = vec![
+				Pos2::new(x_r - 3.5, y_top - 2.5),
+				Pos2::new(x_r + 0.5, y_top),
+				Pos2::new(x_r - 3.5, y_top + 2.5),
+			];
+			p.add(egui::Shape::convex_polygon(top_head, col, Stroke::NONE));
+			// 下辺（右→左）と右縦立ち下がり
+			p.line_segment([Pos2::new(x_r, c.y + 0.5), Pos2::new(x_r, y_bot)], stroke);
+			p.line_segment([Pos2::new(x_r, y_bot), Pos2::new(x_l + 2.0, y_bot)], stroke);
+			let bot_head = vec![
+				Pos2::new(x_l + 3.5, y_bot - 2.5),
+				Pos2::new(x_l - 0.5, y_bot),
+				Pos2::new(x_l + 3.5, y_bot + 2.5),
+			];
+			p.add(egui::Shape::convex_polygon(bot_head, col, Stroke::NONE));
+			// 1曲リピート時は中央にピクセルパーフェクトな「1」バッジを描画
+			if matches!(icon, Icon::RepeatOne) {
+				fill_px(p, c.x - 0.5, c.y - 2.5, c.x + 1.0, c.y + 2.5, col);
+				fill_px(p, c.x - 2.0, c.y - 1.5, c.x - 0.5, c.y - 0.5, col);
+				fill_px(p, c.x - 2.0, c.y + 1.5, c.x + 2.5, c.y + 2.5, col);
+			}
+		}
+		Icon::VolumeHigh => {
+			// スピーカー本体
+			fill_px(p, c.x - 6.0, c.y - 2.5, c.x - 3.0, c.y + 2.5, col);
+			let cone = vec![
+				Pos2::new(c.x - 3.5, c.y - 2.5),
+				Pos2::new(c.x + 0.5, c.y - 5.5),
+				Pos2::new(c.x + 0.5, c.y + 5.5),
+				Pos2::new(c.x - 3.5, c.y + 2.5),
+			];
+			p.add(egui::Shape::convex_polygon(cone, col, Stroke::NONE));
+			// 音波 2 本
+			p.line_segment(
+				[Pos2::new(c.x + 2.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x + 3.5, c.y), Pos2::new(c.x + 2.5, c.y + 2.5)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x + 5.0, c.y - 4.5), Pos2::new(c.x + 6.5, c.y)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x + 6.5, c.y), Pos2::new(c.x + 5.0, c.y + 4.5)],
+				stroke,
+			);
+		}
+		Icon::VolumeMuted => {
+			fill_px(p, c.x - 6.0, c.y - 2.5, c.x - 3.0, c.y + 2.5, col);
+			let cone = vec![
+				Pos2::new(c.x - 3.5, c.y - 2.5),
+				Pos2::new(c.x + 0.5, c.y - 5.5),
+				Pos2::new(c.x + 0.5, c.y + 5.5),
+				Pos2::new(c.x - 3.5, c.y + 2.5),
+			];
+			p.add(egui::Shape::convex_polygon(cone, col, Stroke::NONE));
+			p.line_segment(
+				[Pos2::new(c.x + 2.5, c.y - 3.0), Pos2::new(c.x + 6.5, c.y + 3.0)],
+				stroke,
+			);
+			p.line_segment(
+				[Pos2::new(c.x + 6.5, c.y - 3.0), Pos2::new(c.x + 2.5, c.y + 3.0)],
+				stroke,
+			);
+		}
+	}
+}
+
+/// クラシック Motif / XMMS 風 3D ベベル音量スライダー（0.0..=1.0）。
+pub fn legacy_volume_slider(ui: &mut Ui, volume: &mut f32, width: f32, tooltip: &str) -> Response {
+	let height = 22.0;
+	let (rect, mut response) =
+		ui.allocate_exact_size(Vec2::new(width.max(48.0), height), Sense::click_and_drag());
+	let r = snap_rect(rect);
+	let thumb_w = 9.0;
+	let track_x0 = r.min.x + thumb_w * 0.5;
+	let track_x1 = (r.max.x - thumb_w * 0.5).max(track_x0 + 1.0);
+
+	if (response.clicked() || response.dragged())
+		&& let Some(pos) = response.interact_pointer_pos()
+	{
+		let new_val = ((pos.x - track_x0) / (track_x1 - track_x0)).clamp(0.0, 1.0);
+		if (new_val - *volume).abs() > 1e-4 {
+			*volume = new_val;
+			response.mark_changed();
+		}
+	}
+
+	if ui.is_rect_visible(rect) {
+		let cy = r.center().y.floor();
+		let groove = Rect::from_min_max(
+			Pos2::new(r.min.x + 1.0, cy - 3.0),
+			Pos2::new(r.max.x - 1.0, cy + 3.0),
+		);
+		paint_sunken_bevel(ui.painter(), groove, palette::WELL_BG);
+
+		let frac = volume.clamp(0.0, 1.0);
+		let thumb_cx = (track_x0 + (track_x1 - track_x0) * frac).round();
+		if thumb_cx > groove.min.x + 2.0 {
+			fill_px(
+				ui.painter(),
+				groove.min.x + 2.0,
+				groove.min.y + 2.0,
+				thumb_cx.min(groove.max.x - 2.0),
+				groove.max.y - 2.0,
+				palette::HEADER_BG,
+			);
+		}
+		let thumb = Rect::from_min_max(
+			Pos2::new((thumb_cx - thumb_w * 0.5).floor(), cy - 8.0),
+			Pos2::new((thumb_cx + thumb_w * 0.5).floor(), cy + 8.0),
+		);
+		let thumb_fill = if response.is_pointer_button_down_on() {
+			palette::BG_ACTIVE
+		} else if response.hovered() {
+			palette::BG_HOVER
+		} else {
+			palette::BG
+		};
+		paint_raised_bevel(ui.painter(), thumb, thumb_fill);
+	}
+	response.on_hover_text(tooltip)
 }
 
 /// `egui::Context` 全体にレガシー Linux（角丸0・影0・アニメ0・フェザリング0）スタイルを適用する。

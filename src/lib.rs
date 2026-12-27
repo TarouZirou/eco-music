@@ -4,7 +4,9 @@
 pub mod audio;
 pub mod bookmarks;
 pub mod extract;
+pub mod i18n;
 pub mod player;
+pub mod settings;
 pub mod shuffle;
 pub mod thumbnail;
 pub mod urls;
@@ -34,11 +36,13 @@ pub enum EcoEvent {
 		url: String,
 		title: String,
 		tracks: Vec<extract::Track>,
+		is_single_track: bool,
 	},
 	LoadError(String),
 	Thumbnail {
 		token: u64,
-		id: [u8; 11],
+		key: String,
 		image: thumbnail::DecodedImage,
 	},
+	PickedLocalPath(String),
 }

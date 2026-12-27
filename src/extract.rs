@@ -1,13 +1,14 @@
-//! yt-dlpサブプロセスによる再生リスト取得。`core.py` の `extract_process` /
-//! `load_playlist` 相当。曲数の上限は設けない（旧実装の2000曲制限を廃止）。
+//! マルチサイト（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）および
+//! ローカルファイル・フォルダからの曲一覧・単曲抽出。
 //! 省メモリ化: `--lazy-playlist` + 1行ずつのストリーミング解析により、巨大リストでも
-//! パース時のピークメモリをO(1)に抑え、`Track`本体も固定長ID+`Box<str>`で保持する。
+//! パース時のピークメモリをO(1)に抑える。
 
-use crate::urls;
-use serde::de::{self, Deserializer, Visitor};
+use crate::urls::{self, InputKind, SpotifyKind};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,11 +47,29 @@ impl fmt::Display for ExtractError {
 
 impl std::error::Error for ExtractError {}
 
-/// 省メモリな曲情報: 11バイトの動画IDをインライン保持し、URL文字列の重複ヒープ確保を省く。
+/// 音源の種別（YouTube固定長ID / 汎用HTTPS URL / 検索クエリ / ローカルファイル）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackSource {
+	YouTube([u8; 11]),
+	RemoteUrl(Box<str>),
+	SearchQuery(Box<str>),
+	LocalFile(Box<Path>),
+}
+
+/// 省メモリな曲情報。YouTube 動画は 11 バイト固定長で保持し、他サイト・ローカルファイルも統一管理する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
 	pub title: Box<str>,
-	pub id: [u8; 11],
+	pub source: TrackSource,
+	pub thumbnail: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedSource {
+	pub title: String,
+	pub canonical_url: String,
+	pub tracks: Vec<Track>,
+	pub is_single_track: bool,
 }
 
 impl Track {
@@ -58,32 +77,116 @@ impl Track {
 		let id = urls::parse_track_id(id)?;
 		Some(Self {
 			title: title.into(),
-			id,
+			source: TrackSource::YouTube(id),
+			thumbnail: None,
 		})
 	}
 
-	/// 11文字のASCII動画IDを文字列スライスとして返す。
+	pub fn from_youtube_id(id: [u8; 11], title: impl Into<Box<str>>) -> Self {
+		Self {
+			title: title.into(),
+			source: TrackSource::YouTube(id),
+			thumbnail: None,
+		}
+	}
+
+	pub fn from_remote_url(
+		url: impl Into<Box<str>>,
+		title: impl Into<Box<str>>,
+		thumbnail: Option<Box<str>>,
+	) -> Self {
+		Self {
+			title: title.into(),
+			source: TrackSource::RemoteUrl(url.into()),
+			thumbnail,
+		}
+	}
+
+	pub fn from_search_query(
+		query: impl Into<Box<str>>,
+		title: impl Into<Box<str>>,
+		thumbnail: Option<Box<str>>,
+	) -> Self {
+		Self {
+			title: title.into(),
+			source: TrackSource::SearchQuery(query.into()),
+			thumbnail,
+		}
+	}
+
+	pub fn from_local_file(
+		path: PathBuf,
+		title: impl Into<Box<str>>,
+		thumbnail: Option<Box<str>>,
+	) -> Self {
+		Self {
+			title: title.into(),
+			source: TrackSource::LocalFile(path.into_boxed_path()),
+			thumbnail,
+		}
+	}
+
+	/// 曲を一意に識別するキー（プリロード・サムネイル一致判定用）。
+	pub fn key(&self) -> String {
+		match &self.source {
+			TrackSource::YouTube(id) => format!("yt:{}", std::str::from_utf8(id).unwrap_or("")),
+			TrackSource::RemoteUrl(u) => format!("url:{u}"),
+			TrackSource::SearchQuery(q) => format!("q:{q}"),
+			TrackSource::LocalFile(p) => format!("file:{}", p.to_string_lossy()),
+		}
+	}
+
+	/// YouTube 動画ID（該当する場合のみ）。
 	#[inline]
 	pub fn id_str(&self) -> &str {
-		// Safety: `Track::new` / `urls::parse_track_id` guarantees ASCII bytes.
-		std::str::from_utf8(&self.id).unwrap_or("")
+		match &self.source {
+			TrackSource::YouTube(id) => std::str::from_utf8(id).unwrap_or(""),
+			_ => "",
+		}
 	}
 
-	/// 再生URLを組み立てる。
+	/// 再生URL・パス文字列を組み立てる。
 	pub fn url(&self) -> String {
-		format!("https://www.youtube.com/watch?v={}", self.id_str())
+		match &self.source {
+			TrackSource::YouTube(id) => {
+				format!(
+					"https://www.youtube.com/watch?v={}",
+					std::str::from_utf8(id).unwrap_or("")
+				)
+			}
+			TrackSource::RemoteUrl(u) => u.as_ref().to_owned(),
+			TrackSource::SearchQuery(q) => format!("ytdl://ytsearch1:{q}"),
+			TrackSource::LocalFile(p) => p.to_string_lossy().into_owned(),
+		}
 	}
 
-	/// ヒープ確保なしでm3uへ1行書き出す。
+	/// m3u へ1行書き出す（mpv フォールバック用）。
 	pub fn write_url_line(&self, w: &mut impl Write) -> std::io::Result<()> {
-		w.write_all(b"https://www.youtube.com/watch?v=")?;
-		w.write_all(&self.id)?;
-		w.write_all(b"\n")
+		match &self.source {
+			TrackSource::YouTube(id) => {
+				w.write_all(b"https://www.youtube.com/watch?v=")?;
+				w.write_all(id)?;
+				w.write_all(b"\n")
+			}
+			_ => {
+				w.write_all(self.url().as_bytes())?;
+				w.write_all(b"\n")
+			}
+		}
 	}
 
-	/// サムネイルURLを組み立てる。
-	pub fn thumbnail_url(&self) -> String {
-		format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", self.id_str())
+	/// サムネイル URL またはローカル画像パスを返す。
+	pub fn thumbnail_url(&self) -> Option<String> {
+		if let Some(t) = &self.thumbnail {
+			return Some(t.as_ref().to_owned());
+		}
+		match &self.source {
+			TrackSource::YouTube(id) => Some(format!(
+				"https://i.ytimg.com/vi/{}/mqdefault.jpg",
+				std::str::from_utf8(id).unwrap_or("")
+			)),
+			_ => None,
+		}
 	}
 }
 
@@ -200,9 +303,509 @@ struct CompactLine {
 	#[serde(default, deserialize_with = "deserialize_opt_string")]
 	i: Option<String>,
 	#[serde(default, deserialize_with = "deserialize_opt_string")]
+	u: Option<String>,
+	#[serde(default, deserialize_with = "deserialize_opt_string")]
 	t: Option<String>,
 	#[serde(default, deserialize_with = "deserialize_opt_string")]
 	a: Option<String>,
+	#[serde(default, deserialize_with = "deserialize_opt_string")]
+	th: Option<String>,
+}
+
+/// 任意の音楽リンク（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）
+/// またはローカルファイル・フォルダから曲一覧を読み込む。
+pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, ExtractError> {
+	let kind = urls::classify_input(value).map_err(ExtractError::Invalid)?;
+	let canonical_url = kind.canonical();
+	match kind {
+		InputKind::LocalPath(path) => load_local_path(&path, canonical_url),
+		InputKind::YouTubeTrack(id) => {
+			let id_s = std::str::from_utf8(&id).unwrap_or("YouTube");
+			let track = Track::from_youtube_id(id, id_s);
+			Ok(LoadedSource {
+				title: id_s.to_owned(),
+				canonical_url,
+				tracks: vec![track],
+				is_single_track: true,
+			})
+		}
+		InputKind::YouTubePlaylist(url) => {
+			let (title, tracks) = load_playlist(&url, cancel)?;
+			Ok(LoadedSource {
+				title,
+				canonical_url,
+				tracks,
+				is_single_track: false,
+			})
+		}
+		InputKind::Spotify { kind, id, .. } => load_spotify(kind, &id, canonical_url, cancel),
+		InputKind::AppleMusic {
+			is_single,
+			song_id,
+			..
+		} => load_apple_music(&canonical_url, is_single, song_id.as_deref(), cancel),
+		InputKind::RemoteAudio {
+			likely_single, ..
+		} => load_remote_ytdlp(&canonical_url, likely_single, cancel),
+	}
+}
+
+/// ローカルの単一音声ファイルまたはフォルダ（再帰）を読み込む。
+pub fn load_local_path(path: &Path, canonical_url: String) -> Result<LoadedSource, ExtractError> {
+	if path.is_file() {
+		if !urls::is_audio_file(path) {
+			return Err(ExtractError::Failed(
+				"対応していないローカル音声ファイル形式です。",
+			));
+		}
+		let title = file_stem_title(path);
+		let thumb = path.parent().and_then(find_folder_cover);
+		let track = Track::from_local_file(path.to_path_buf(), title.clone(), thumb);
+		return Ok(LoadedSource {
+			title,
+			canonical_url,
+			tracks: vec![track],
+			is_single_track: true,
+		});
+	}
+	if !path.is_dir() {
+		return Err(ExtractError::Failed(
+			"指定されたファイルまたはフォルダが見つかりません。",
+		));
+	}
+	let mut files = Vec::new();
+	collect_audio_files_recursive(path, &mut files);
+	files.sort();
+	if files.is_empty() {
+		return Err(ExtractError::Failed(
+			"フォルダ内に対応した音声ファイルが見つかりません。",
+		));
+	}
+	let root_cover = find_folder_cover(path);
+	let mut tracks = Vec::with_capacity(files.len());
+	for f in files {
+		let title = file_stem_title(&f);
+		let thumb = f
+			.parent()
+			.and_then(find_folder_cover)
+			.or_else(|| root_cover.clone());
+		tracks.push(Track::from_local_file(f, title, thumb));
+	}
+	let dir_title = path
+		.file_name()
+		.and_then(|n| n.to_str())
+		.filter(|s| !s.is_empty())
+		.unwrap_or("Local Folder")
+		.to_owned();
+	Ok(LoadedSource {
+		title: dir_title,
+		canonical_url,
+		tracks,
+		is_single_track: false,
+	})
+}
+
+fn file_stem_title(path: &Path) -> String {
+	path.file_stem()
+		.or_else(|| path.file_name())
+		.and_then(|s| s.to_str())
+		.filter(|s| !s.is_empty())
+		.unwrap_or("Audio")
+		.to_owned()
+}
+
+fn find_folder_cover(dir: &Path) -> Option<Box<str>> {
+	const NAMES: [&str; 8] = [
+		"cover.jpg",
+		"cover.jpeg",
+		"folder.jpg",
+		"folder.jpeg",
+		"album.jpg",
+		"album.jpeg",
+		"front.jpg",
+		"front.jpeg",
+	];
+	for name in NAMES {
+		let p = dir.join(name);
+		if p.is_file() {
+			return Some(p.to_string_lossy().into_owned().into_boxed_str());
+		}
+	}
+	None
+}
+
+fn collect_audio_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+	let mut stack = vec![dir.to_path_buf()];
+	while let Some(cur) = stack.pop() {
+		let Ok(entries) = std::fs::read_dir(&cur) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			let p = entry.path();
+			if p.is_dir() {
+				stack.push(p);
+			} else if p.is_file() && urls::is_audio_file(&p) {
+				out.push(p);
+			}
+		}
+	}
+}
+
+/// 汎用 HTTPS 音楽サイト（SoundCloud / Bandcamp / Niconico / Mixcloud / Vimeo 等）を yt-dlp で取得する。
+fn load_remote_ytdlp(
+	url: &str,
+	likely_single: bool,
+	cancel: &AtomicBool,
+) -> Result<LoadedSource, ExtractError> {
+	let mut cmd = Command::new(YT_DLP);
+	cmd
+		.args([
+			"--ignore-config",
+			"--flat-playlist",
+			"--lazy-playlist",
+			"--no-warnings",
+			"--skip-download",
+			"--ignore-errors",
+			"--socket-timeout",
+			"15",
+			"--retries",
+			"2",
+			"--print",
+			r#"{"p":%(playlist_title|"")j,"i":%(id|"")j,"u":%(webpage_url|%(url|""))j,"t":%(title|"")j,"a":%(availability|"")j,"th":%(thumbnail|"")j}"#,
+			"--",
+		])
+		.arg(url);
+	let (title, tracks) = run_streaming_playlist(&mut cmd, cancel, EXTRACT_TIMEOUT)?;
+	let is_single_track = tracks.len() == 1 && likely_single;
+	let final_title = if title == "Playlist" && tracks.len() == 1 {
+		tracks[0].title.as_ref().to_owned()
+	} else {
+		title
+	};
+	Ok(LoadedSource {
+		title: final_title,
+		canonical_url: url.to_owned(),
+		tracks,
+		is_single_track,
+	})
+}
+
+/// 単発 `curl` で公開 HTML ページ（Spotify Embed / Apple Music）を取得する（最大 4 MiB）。
+fn fetch_public_html(url: &str, cancel: &AtomicBool) -> Result<String, ExtractError> {
+	let mut cmd = Command::new("curl");
+	cmd.args([
+		"-sSL",
+		"--fail",
+		"--proto",
+		"=https",
+		"--max-redirs",
+		"5",
+		"--max-time",
+		"15",
+		"--max-filesize",
+		"4194304",
+		"-A",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"--",
+		url,
+	]);
+	run_extractor(&mut cmd, cancel, Duration::from_secs(20))
+}
+
+/// Spotify Embed ページの `__NEXT_DATA__` から曲・アルバム・プレイリストを抽出する（APIキー不要）。
+fn load_spotify(
+	kind: SpotifyKind,
+	id: &str,
+	canonical_url: String,
+	cancel: &AtomicBool,
+) -> Result<LoadedSource, ExtractError> {
+	let k = match kind {
+		SpotifyKind::Track => "track",
+		SpotifyKind::Album => "album",
+		SpotifyKind::Playlist => "playlist",
+	};
+	let embed_url = format!("https://open.spotify.com/embed/{k}/{id}");
+	let html = fetch_public_html(&embed_url, cancel)?;
+	parse_spotify_embed_html(&html, kind == SpotifyKind::Track, canonical_url)
+}
+
+pub fn parse_spotify_embed_html(
+	html: &str,
+	is_single: bool,
+	canonical_url: String,
+) -> Result<LoadedSource, ExtractError> {
+	let marker = r#"<script id="__NEXT_DATA__""#;
+	let start = html
+		.find(marker)
+		.and_then(|idx| html[idx..].find('>').map(|o| idx + o + 1))
+		.ok_or(ExtractError::Failed(
+			"Spotify の公開メタデータを取得できませんでした。",
+		))?;
+	let end = html[start..]
+		.find("</script>")
+		.map(|o| start + o)
+		.ok_or(ExtractError::Failed(
+			"Spotify の公開メタデータを解析できませんでした。",
+		))?;
+	let root: serde_json::Value = serde_json::from_str(&html[start..end]).map_err(|_| {
+		ExtractError::Failed("Spotify の公開メタデータ JSON が不正です。")
+	})?;
+	let entity = root
+		.pointer("/props/pageProps/state/data/entity")
+		.ok_or(ExtractError::Failed(
+			"Spotify のトラック情報が見つかりません（非公開リストは未対応）。",
+		))?;
+
+	let title = entity
+		.get("name")
+		.and_then(|v| v.as_str())
+		.filter(|s| !s.is_empty())
+		.unwrap_or("Spotify")
+		.to_owned();
+	let cover = entity
+		.pointer("/coverArt/sources/0/url")
+		.or_else(|| entity.pointer("/visualIdentity/image/0/url"))
+		.and_then(|v| v.as_str())
+		.filter(|u| urls::is_safe_https_url(u))
+		.map(|u| u.to_owned().into_boxed_str());
+
+	let mut tracks = Vec::new();
+	if let Some(list) = entity.get("trackList").and_then(|v| v.as_array())
+		&& !list.is_empty()
+	{
+		for item in list {
+			let t_name = item
+				.get("title")
+				.and_then(|v| v.as_str())
+				.map(str::trim)
+				.unwrap_or("");
+			if t_name.is_empty() {
+				continue;
+			}
+			let artist = item
+				.get("subtitle")
+				.and_then(|v| v.as_str())
+				.map(str::trim)
+				.unwrap_or("");
+			let display = if artist.is_empty() {
+				t_name.to_owned()
+			} else {
+				format!("{artist} - {t_name}")
+			};
+			let query = format!("{display} audio");
+			tracks.push(Track::from_search_query(query, display, cover.clone()));
+		}
+	} else {
+		// 単曲（entity.type == "track"）
+		let artists: Vec<&str> = entity
+			.get("artists")
+			.and_then(|v| v.as_array())
+			.map(|arr| {
+				arr.iter()
+					.filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+					.collect()
+			})
+			.unwrap_or_default();
+		let display = if artists.is_empty() {
+			title.clone()
+		} else {
+			format!("{} - {title}", artists.join(", "))
+		};
+		let query = format!("{display} audio");
+		tracks.push(Track::from_search_query(query, display, cover));
+	}
+
+	if tracks.is_empty() {
+		return Err(ExtractError::Failed(
+			"Spotify から再生可能な曲を取得できませんでした。",
+		));
+	}
+	Ok(LoadedSource {
+		title,
+		canonical_url,
+		is_single_track: is_single || tracks.len() == 1,
+		tracks,
+	})
+}
+
+/// Apple Music の公開ページ（JSON-LD）から曲・アルバム・プレイリストを抽出する（APIキー不要）。
+fn load_apple_music(
+	canonical_url: &str,
+	is_single: bool,
+	song_id: Option<&str>,
+	cancel: &AtomicBool,
+) -> Result<LoadedSource, ExtractError> {
+	let html = fetch_public_html(canonical_url, cancel)?;
+	parse_apple_music_html(&html, is_single, song_id, canonical_url.to_owned())
+}
+
+pub fn parse_apple_music_html(
+	html: &str,
+	is_single: bool,
+	song_id: Option<&str>,
+	canonical_url: String,
+) -> Result<LoadedSource, ExtractError> {
+	let mut search_from = 0usize;
+	let mut album_title = None::<String>;
+	let mut album_artist = None::<String>;
+	let mut album_cover = None::<Box<str>>;
+	let mut tracks = Vec::new();
+
+	while let Some(rel) = html[search_from..].find("application/ld+json") {
+		let pos = search_from + rel;
+		let Some(gt) = html[pos..].find('>') else {
+			break;
+		};
+		let body_start = pos + gt + 1;
+		let Some(end_rel) = html[body_start..].find("</script>") else {
+			break;
+		};
+		let json_str = html[body_start..body_start + end_rel].trim();
+		search_from = body_start + end_rel + 9;
+
+		let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+			continue;
+		};
+		let ty = val.get("@type").and_then(|v| v.as_str()).unwrap_or("");
+		let name = val
+			.get("name")
+			.and_then(|v| v.as_str())
+			.map(str::trim)
+			.filter(|s| !s.is_empty());
+		if album_title.is_none()
+			&& let Some(n) = name
+		{
+			album_title = Some(n.to_owned());
+		}
+		if album_cover.is_none() {
+			album_cover = val
+				.get("image")
+				.and_then(|v| {
+					v.as_str()
+						.or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()))
+				})
+				.filter(|u| urls::is_safe_https_url(u))
+				.map(|u| u.to_owned().into_boxed_str());
+		}
+		if album_artist.is_none() {
+			album_artist = extract_ld_artist(&val);
+		}
+
+		let track_arr = val
+			.get("tracks")
+			.or_else(|| val.get("track"))
+			.and_then(|v| v.as_array());
+		if let Some(arr) = track_arr {
+			for item in arr {
+				let Some(t_name) = item
+					.get("name")
+					.and_then(|v| v.as_str())
+					.map(str::trim)
+					.filter(|s| !s.is_empty())
+				else {
+					continue;
+				};
+				if let Some(target_id) = song_id {
+					let matched = item
+						.get("url")
+						.and_then(|v| v.as_str())
+						.is_some_and(|u| u.ends_with(&format!("/{target_id}")));
+					if !matched {
+						continue;
+					}
+				}
+				let artist = extract_ld_artist(item).or_else(|| album_artist.clone());
+				let thumb = item
+					.pointer("/audio/thumbnailUrl")
+					.and_then(|v| v.as_str())
+					.filter(|u| urls::is_safe_https_url(u))
+					.map(|u| u.to_owned().into_boxed_str())
+					.or_else(|| album_cover.clone());
+				let display = match artist {
+					Some(a) if !a.is_empty() => format!("{a} - {t_name}"),
+					_ => t_name.to_owned(),
+				};
+				tracks.push(Track::from_search_query(
+					format!("{display} audio"),
+					display,
+					thumb,
+				));
+			}
+		} else if matches!(ty, "MusicRecording" | "MusicComposition")
+			&& let Some(n) = name
+		{
+			let artist = extract_ld_artist(&val).or_else(|| album_artist.clone());
+			let display = match artist {
+				Some(a) if !a.is_empty() => format!("{a} - {n}"),
+				_ => n.to_owned(),
+			};
+			tracks.push(Track::from_search_query(
+				format!("{display} audio"),
+				display,
+				album_cover.clone(),
+			));
+		}
+	}
+
+	if tracks.is_empty()
+		&& let Some(t) = album_title.clone()
+	{
+		let display = match album_artist {
+			Some(a) if !a.is_empty() => format!("{a} - {t}"),
+			_ => t,
+		};
+		tracks.push(Track::from_search_query(
+			format!("{display} audio"),
+			display,
+			album_cover,
+		));
+	}
+
+	if tracks.is_empty() {
+		return Err(ExtractError::Failed(
+			"Apple Music から曲情報を取得できませんでした。",
+		));
+	}
+	let title = album_title.unwrap_or_else(|| tracks[0].title.as_ref().to_owned());
+	Ok(LoadedSource {
+		title,
+		canonical_url,
+		is_single_track: is_single || tracks.len() == 1,
+		tracks,
+	})
+}
+
+fn extract_ld_artist(val: &serde_json::Value) -> Option<String> {
+	for field in ["byArtist", "author", "composer"] {
+		if let Some(v) = val.get(field) {
+			if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+				return Some(s.to_owned());
+			}
+			if let Some(s) = v
+				.get("name")
+				.and_then(|n| n.as_str())
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
+			{
+				return Some(s.to_owned());
+			}
+			if let Some(arr) = v.as_array() {
+				let names: Vec<&str> = arr
+					.iter()
+					.filter_map(|x| {
+						x.as_str()
+							.or_else(|| x.get("name").and_then(|n| n.as_str()))
+					})
+					.map(str::trim)
+					.filter(|s| !s.is_empty())
+					.collect();
+				if !names.is_empty() {
+					return Some(names.join(", "));
+				}
+			}
+		}
+	}
+	None
 }
 
 /// 外部yt-dlpをストリーミングモードで呼び出して再生リストを全件取得する。
@@ -249,20 +852,44 @@ fn push_compact_line(line: &str, playlist_title: &mut Option<String>, tracks: &m
 	if is_unavailable_status(row.a.as_deref()) {
 		return;
 	}
-	let Some(id) = row.i else {
-		return;
-	};
 	if let Some(raw_title) = row.t.as_deref()
 		&& is_unavailable_title(raw_title)
 	{
 		return;
 	}
-	let title = row
-		.t
-		.filter(|s| !s.is_empty() && s != "NA")
-		.unwrap_or_else(|| id.clone());
-	if let Some(track) = Track::new(&id, title) {
-		tracks.push(track);
+	let thumb = row
+		.th
+		.filter(|u| urls::is_safe_https_url(u))
+		.map(String::into_boxed_str);
+	// 1. YouTube 11文字ID（`u` が未指定または YouTube URL の場合）
+	if let Some(id) = row.i.as_deref()
+		&& urls::is_track_id(id)
+		&& row
+			.u
+			.as_deref()
+			.is_none_or(|u| u.is_empty() || u.contains("youtube.com") || u.contains("youtu.be"))
+	{
+		let title = row
+			.t
+			.filter(|s| !s.is_empty() && s != "NA")
+			.unwrap_or_else(|| id.to_owned());
+		if let Some(mut track) = Track::new(id, title) {
+			track.thumbnail = thumb;
+			tracks.push(track);
+		}
+		return;
+	}
+	// 2. 汎用 HTTPS URL（SoundCloud / Bandcamp / Niconico 等）
+	if let Some(remote) = row
+		.u
+		.filter(|u| urls::is_safe_https_url(u))
+	{
+		let title = row
+			.t
+			.filter(|s| !s.is_empty() && s != "NA")
+			.or_else(|| row.i.filter(|s| !s.is_empty() && s != "NA"))
+			.unwrap_or_else(|| remote.clone());
+		tracks.push(Track::from_remote_url(remote, title, thumb));
 	}
 }
 
@@ -638,9 +1265,39 @@ mod tests {
 		assert_eq!(&*tracks[0].title, "Song \"1\"");
 		assert_eq!(&*tracks[1].title, "12345678901");
 		assert_eq!(
-			tracks[0].thumbnail_url(),
-			"https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg"
+			tracks[0].thumbnail_url().as_deref(),
+			Some("https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg")
 		);
+	}
+
+	#[test]
+	fn parses_spotify_apple_and_local_sources() {
+		let sp_html = r#"<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"My Album","type":"album","coverArt":{"sources":[{"url":"https://i.scdn.co/image/abc"}]},"trackList":[{"title":"Track A","subtitle":"Artist 1"},{"title":"Track B","subtitle":"Artist 2"}]}}}}}}</script></html>"#;
+		let sp = parse_spotify_embed_html(sp_html, false, "https://open.spotify.com/album/abc".into()).unwrap();
+		assert_eq!(sp.title, "My Album");
+		assert_eq!(sp.tracks.len(), 2);
+		assert_eq!(&*sp.tracks[0].title, "Artist 1 - Track A");
+		assert_eq!(sp.tracks[0].thumbnail_url().as_deref(), Some("https://i.scdn.co/image/abc"));
+
+		let am_html = r#"<html><script type="application/ld+json">{"@type":"MusicAlbum","name":"DSOTM","byArtist":{"name":"Pink Floyd"},"image":"https://is1-ssl.mzstatic.com/art.jpg","tracks":[{"@type":"MusicRecording","name":"Time","url":"https://music.apple.com/us/song/time/1001"},{"@type":"MusicRecording","name":"Money","url":"https://music.apple.com/us/song/money/1002"}]}</script></html>"#;
+		let am = parse_apple_music_html(am_html, false, None, "https://music.apple.com/us/album/dsotm/1".into()).unwrap();
+		assert_eq!(am.tracks.len(), 2);
+		assert_eq!(&*am.tracks[1].title, "Pink Floyd - Money");
+		let am_single = parse_apple_music_html(am_html, true, Some("1002"), "https://music.apple.com/us/album/dsotm/1?i=1002".into()).unwrap();
+		assert!(am_single.is_single_track);
+		assert_eq!(am_single.tracks.len(), 1);
+		assert_eq!(&*am_single.tracks[0].title, "Pink Floyd - Money");
+
+		let dir = std::env::temp_dir().join(format!("eco-local-{}", rand::random::<u64>()));
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("01_first.mp3"), b"dummy").unwrap();
+		std::fs::write(dir.join("02_second.flac"), b"dummy").unwrap();
+		std::fs::write(dir.join("notes.txt"), b"ignore").unwrap();
+		let loaded = load_local_path(&dir, dir.to_string_lossy().into_owned()).unwrap();
+		assert_eq!(loaded.tracks.len(), 2);
+		assert_eq!(&*loaded.tracks[0].title, "01_first");
+		assert_eq!(&*loaded.tracks[1].title, "02_second");
+		std::fs::remove_dir_all(&dir).ok();
 	}
 
 	#[test]

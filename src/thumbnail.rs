@@ -44,10 +44,31 @@ pub enum ThumbnailError {
 /// 動画IDからYouTubeサムネイル（mqdefault.jpg）を取得し、縮小済みRGBA画像を返す。
 pub fn fetch_thumbnail(video_id: &str, cancel: &AtomicBool) -> Result<DecodedImage, ThumbnailError> {
 	let url = urls::thumbnail_url(video_id).ok_or(ThumbnailError::InvalidId)?;
+	fetch_thumbnail_source(&url, cancel)
+}
+
+/// 任意の HTTPS サムネイル URL またはローカル画像ファイルパスから縮小済み RGBA 画像を返す。
+pub fn fetch_thumbnail_source(
+	source: &str,
+	cancel: &AtomicBool,
+) -> Result<DecodedImage, ThumbnailError> {
 	if cancel.load(Ordering::Relaxed) {
 		return Err(ThumbnailError::Cancelled);
 	}
-	let bytes = download_https_bytes(&url, cancel)?;
+	let bytes = if urls::is_safe_https_url(source) {
+		download_https_bytes(source, cancel)?
+	} else {
+		let p = std::path::Path::new(source);
+		if p.is_file() {
+			let meta = std::fs::metadata(p).map_err(|_| ThumbnailError::FetchFailed)?;
+			if meta.len() == 0 || meta.len() > (MAX_DOWNLOAD_BYTES * 4) as u64 {
+				return Err(ThumbnailError::TooLarge);
+			}
+			std::fs::read(p).map_err(|_| ThumbnailError::FetchFailed)?
+		} else {
+			return Err(ThumbnailError::InvalidId);
+		}
+	};
 	if cancel.load(Ordering::Relaxed) {
 		return Err(ThumbnailError::Cancelled);
 	}
@@ -59,11 +80,12 @@ fn download_https_bytes(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Thumb
 	cmd
 		.args([
 			"--silent",
+			"-L",
 			"--fail",
 			"--proto",
 			"=https",
 			"--max-redirs",
-			"0",
+			"5",
 			"--max-time",
 			"10",
 			"--max-filesize",
@@ -136,7 +158,7 @@ pub fn decode_and_resize_jpeg(
 	max_w: usize,
 	max_h: usize,
 ) -> Result<DecodedImage, ThumbnailError> {
-	if bytes.is_empty() || bytes.len() > MAX_DOWNLOAD_BYTES {
+	if bytes.is_empty() || bytes.len() > MAX_DOWNLOAD_BYTES * 4 {
 		return Err(ThumbnailError::TooLarge);
 	}
 	let options = DecoderOptions::default()

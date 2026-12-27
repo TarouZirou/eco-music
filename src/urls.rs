@@ -1,6 +1,16 @@
-//! 再生リストURL・動画IDの正規化と検証。`core.py` の `playlist_url` 相当。
+//! 音楽リンク（YouTube / YouTube Music / Spotify / Apple Music / SoundCloud / Bandcamp 等）
+//! およびローカルファイル・フォルダの分類・正規化・検証。
 
 use std::fmt;
+use std::path::{Path, PathBuf};
+
+const YT_HOSTS: [&str; 5] = [
+	"music.youtube.com",
+	"www.youtube.com",
+	"youtube.com",
+	"m.youtube.com",
+	"youtu.be",
+];
 
 const HOSTS: [&str; 4] = [
 	"music.youtube.com",
@@ -8,6 +18,67 @@ const HOSTS: [&str; 4] = [
 	"youtube.com",
 	"m.youtube.com",
 ];
+
+/// 対応するローカル音声ファイル拡張子（小文字）。
+pub const AUDIO_EXTENSIONS: [&str; 17] = [
+	"mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", "wma", "webm", "mkv", "mka", "aiff", "aif",
+	"alac", "ape", "wv", "mpc",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotifyKind {
+	Track,
+	Album,
+	Playlist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputKind {
+	YouTubePlaylist(String),
+	YouTubeTrack([u8; 11]),
+	Spotify {
+		kind: SpotifyKind,
+		id: String,
+		canonical: String,
+	},
+	AppleMusic {
+		is_single: bool,
+		song_id: Option<String>,
+		canonical: String,
+	},
+	RemoteAudio {
+		canonical: String,
+		likely_single: bool,
+	},
+	LocalPath(PathBuf),
+}
+
+impl InputKind {
+	pub fn canonical(&self) -> String {
+		match self {
+			Self::YouTubePlaylist(u) => u.clone(),
+			Self::YouTubeTrack(id) => {
+				let s = std::str::from_utf8(id).unwrap_or("");
+				format!("https://www.youtube.com/watch?v={s}")
+			}
+			Self::Spotify { canonical, .. } => canonical.clone(),
+			Self::AppleMusic { canonical, .. } => canonical.clone(),
+			Self::RemoteAudio { canonical, .. } => canonical.clone(),
+			Self::LocalPath(p) => p.to_string_lossy().into_owned(),
+		}
+	}
+
+	pub fn is_single_track(&self) -> bool {
+		match self {
+			Self::YouTubeTrack(_) => true,
+			Self::Spotify { kind, .. } => *kind == SpotifyKind::Track,
+			Self::AppleMusic { is_single, .. } => *is_single,
+			Self::RemoteAudio { likely_single, .. } => *likely_single,
+			Self::LocalPath(p) => p.is_file(),
+			Self::YouTubePlaylist(_) => false,
+		}
+	}
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlError(pub String);
@@ -21,7 +92,10 @@ impl fmt::Display for UrlError {
 impl std::error::Error for UrlError {}
 
 fn err_untrusted() -> UrlError {
-	UrlError("https://music.youtube.com/playlist?list=… を入力してください".into())
+	UrlError(
+		"https:// URL（YouTube / Spotify / Apple Music / SoundCloud / Bandcamp 等）またはローカルパスを入力してください"
+			.into(),
+	)
 }
 
 fn err_no_id() -> UrlError {
@@ -139,6 +213,234 @@ pub fn playlist_url(value: &str) -> Result<String, UrlError> {
 	Ok(format!("https://www.youtube.com/playlist?list={id}"))
 }
 
+/// パスが対応ローカル音声ファイルか判定する。
+pub fn is_audio_file(path: &Path) -> bool {
+	path.extension()
+		.and_then(|e| e.to_str())
+		.is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// `~` 展開および `file://` URI 解決を行ってローカルパスへ変換する。
+pub fn parse_local_path(raw: &str) -> Option<PathBuf> {
+	let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+	if trimmed.is_empty() {
+		return None;
+	}
+	if let Some(rest) = trimmed.strip_prefix("file://") {
+		let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+		let decoded = percent_decode(path_part);
+		let p = PathBuf::from(decoded);
+		if p.exists() {
+			return Some(p);
+		}
+		return None;
+	}
+	if let Some(rest) = trimmed.strip_prefix("~/") {
+		let home = std::env::var_os("HOME")?;
+		let p = PathBuf::from(home).join(rest);
+		if p.exists() {
+			return Some(p);
+		}
+		return None;
+	}
+	if trimmed == "~" {
+		let home = std::env::var_os("HOME")?;
+		let p = PathBuf::from(home);
+		if p.exists() {
+			return Some(p);
+		}
+		return None;
+	}
+	if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+		let p = PathBuf::from(trimmed);
+		if p.exists() {
+			return Some(p);
+		}
+	}
+	None
+}
+
+/// 任意の音楽リンク（単曲・再生リスト・アルバム）またはローカルファイル/フォルダを分類・正規化する。
+pub fn classify_input(raw: &str) -> Result<InputKind, UrlError> {
+	let trimmed = raw.trim();
+	if trimmed.is_empty() {
+		return Err(err_untrusted());
+	}
+	// ローカルファイル・フォルダの判定を先に行う
+	if let Some(local) = parse_local_path(trimmed) {
+		if local.is_dir() || (local.is_file() && is_audio_file(&local)) {
+			return Ok(InputKind::LocalPath(local));
+		}
+		return Err(UrlError(
+			"対応していないローカルファイル形式です（mp3/flac/ogg/opus/m4a/wav/webm等）".into(),
+		));
+	}
+
+	let parsed = url::Url::parse(trimmed).map_err(|_| err_untrusted())?;
+	if parsed.scheme() != "https"
+		|| !parsed.username().is_empty()
+		|| parsed.password().is_some()
+		|| parsed.port().is_some_and(|p| p != 443)
+	{
+		return Err(err_untrusted());
+	}
+	let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+		return Err(err_untrusted());
+	};
+	if !host.contains('.') || host == "localhost" || host.ends_with(".local") {
+		return Err(err_untrusted());
+	}
+
+	// 1. YouTube / YouTube Music
+	if YT_HOSTS.contains(&host.as_str()) {
+		let mut list_ids = Vec::new();
+		let mut vid_id = None;
+		for pair in parsed.query().unwrap_or_default().split('&') {
+			let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+			let key = percent_decode(k);
+			if key == "list" {
+				let val = percent_decode(v);
+				if !val.is_empty() {
+					list_ids.push(val);
+				}
+			} else if key == "v" {
+				vid_id = parse_track_id(&percent_decode(v));
+			}
+		}
+		// youtu.be/<id> または /shorts/<id> または /live/<id>
+		if vid_id.is_none() {
+			let segs: Vec<&str> = parsed
+				.path_segments()
+				.map(|s| s.filter(|p| !p.is_empty()).collect())
+				.unwrap_or_default();
+			if host == "youtu.be" && !segs.is_empty() {
+				vid_id = parse_track_id(segs[0]);
+			} else if segs.len() >= 2 && matches!(segs[0], "shorts" | "live" | "embed") {
+				vid_id = parse_track_id(segs[1]);
+			}
+		}
+		// 明示的な再生リストURL（/playlist?list=...）または固定リストID付きURL
+		let path_is_playlist = parsed.path().starts_with("/playlist");
+		if list_ids.len() == 1 {
+			let id = &list_ids[0];
+			if is_playlist_id(id) && !id.starts_with("RD") && !id.starts_with("UL") {
+				if path_is_playlist || vid_id.is_none() {
+					return Ok(InputKind::YouTubePlaylist(format!(
+						"https://www.youtube.com/playlist?list={id}"
+					)));
+				}
+				// watch?v=...&list=PL... は従来どおり再生リストとして扱う
+				return Ok(InputKind::YouTubePlaylist(format!(
+					"https://www.youtube.com/playlist?list={id}"
+				)));
+			} else if path_is_playlist {
+				return Err(err_radio());
+			}
+		}
+		if let Some(id) = vid_id {
+			return Ok(InputKind::YouTubeTrack(id));
+		}
+		return Err(err_no_id());
+	}
+
+	// 2. Spotify (open.spotify.com/[intl-xx/]{track|album|playlist}/<id>)
+	if host == "open.spotify.com" || host == "play.spotify.com" {
+		let segs: Vec<&str> = parsed
+			.path_segments()
+			.map(|s| s.filter(|p| !p.is_empty()).collect())
+			.unwrap_or_default();
+		let mut i = 0;
+		if segs.first().is_some_and(|s| s.starts_with("intl-")) {
+			i += 1;
+		}
+		if segs.get(i).copied() == Some("embed") {
+			i += 1;
+		}
+		if let (Some(&kind_str), Some(&id)) = (segs.get(i), segs.get(i + 1))
+			&& id.len() >= 10
+			&& id.chars().all(|c| c.is_ascii_alphanumeric())
+		{
+			let kind = match kind_str {
+				"track" => Some(SpotifyKind::Track),
+				"album" => Some(SpotifyKind::Album),
+				"playlist" => Some(SpotifyKind::Playlist),
+				_ => None,
+			};
+			if let Some(kind) = kind {
+				let k = match kind {
+					SpotifyKind::Track => "track",
+					SpotifyKind::Album => "album",
+					SpotifyKind::Playlist => "playlist",
+				};
+				return Ok(InputKind::Spotify {
+					kind,
+					id: id.to_owned(),
+					canonical: format!("https://open.spotify.com/{k}/{id}"),
+				});
+			}
+		}
+		return Err(err_untrusted());
+	}
+
+	// 3. Apple Music (music.apple.com)
+	if host == "music.apple.com" || host == "geo.music.apple.com" {
+		let segs: Vec<&str> = parsed
+			.path_segments()
+			.map(|s| s.filter(|p| !p.is_empty()).collect())
+			.unwrap_or_default();
+		let song_param = parsed
+			.query()
+			.unwrap_or_default()
+			.split('&')
+			.find_map(|p| {
+				let (k, v) = p.split_once('=')?;
+				(k == "i" && !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+					.then(|| v.to_owned())
+			});
+		let is_song_path = segs.contains(&"song");
+		let is_album_or_pl = segs.iter().any(|&s| s == "album" || s == "playlist");
+		if is_song_path || is_album_or_pl {
+			let is_single = is_song_path || song_param.is_some();
+			return Ok(InputKind::AppleMusic {
+				is_single,
+				song_id: song_param,
+				canonical: parsed.as_str().to_owned(),
+			});
+		}
+		return Err(err_untrusted());
+	}
+
+	// 4. SoundCloud / Bandcamp / その他 yt-dlp 対応 HTTPS 音楽サイト全般
+	let path = parsed.path().to_ascii_lowercase();
+	let likely_single = if host == "soundcloud.com" || host.ends_with(".soundcloud.com") {
+		!path.contains("/sets/") && !path.ends_with("/tracks") && !path.ends_with("/likes")
+	} else if host.ends_with(".bandcamp.com") || host == "bandcamp.com" {
+		path.contains("/track/")
+	} else {
+		!path.contains("playlist") && !path.contains("/album") && !path.contains("/sets/")
+	};
+	Ok(InputKind::RemoteAudio {
+		canonical: parsed.as_str().to_owned(),
+		likely_single,
+	})
+}
+
+/// ブックマーク保存用に任意の有効入力（マルチサイトURL・ローカルパス）を正規化する。
+pub fn normalize_bookmark_url(raw: &str) -> Result<String, UrlError> {
+	classify_input(raw).map(|k| k.canonical())
+}
+
+/// 任意の HTTPS サムネイル URL として安全か検証する。
+pub fn is_safe_https_url(raw: &str) -> bool {
+	let Ok(parsed) = url::Url::parse(raw.trim()) else {
+		return false;
+	};
+	parsed.scheme() == "https"
+		&& parsed.username().is_empty()
+		&& parsed.password().is_none()
+		&& parsed.host_str().is_some_and(|h| h.contains('.'))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -192,5 +494,62 @@ mod tests {
 		assert!(video_id_from_url("https://evil.example/watch?v=abcdefghijk").is_none());
 		assert!(video_id_from_url("https://www.youtube.com/watch?v=short").is_none());
 		assert!(thumbnail_url("../etc/pass").is_none());
+	}
+
+	#[test]
+	fn classifies_multi_site_single_and_playlist_inputs() {
+		assert_eq!(
+			classify_input("https://youtu.be/6Ks9W4VGmbw").unwrap(),
+			InputKind::YouTubeTrack(*b"6Ks9W4VGmbw")
+		);
+		assert_eq!(
+			classify_input("https://music.youtube.com/watch?v=6Ks9W4VGmbw").unwrap(),
+			InputKind::YouTubeTrack(*b"6Ks9W4VGmbw")
+		);
+		assert_eq!(
+			classify_input("https://open.spotify.com/intl-ja/track/4cOdK2wGLETKBW3PvgPWqT?si=abc")
+				.unwrap(),
+			InputKind::Spotify {
+				kind: SpotifyKind::Track,
+				id: "4cOdK2wGLETKBW3PvgPWqT".into(),
+				canonical: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into(),
+			}
+		);
+		assert!(
+			!classify_input("https://open.spotify.com/album/4LH4d3cOWNNsVw41Gqt2kv")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(
+			classify_input("https://music.apple.com/us/album/dark-side/1065973699?i=1065973702")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(
+			!classify_input("https://music.apple.com/us/album/dark-side/1065973699")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(
+			classify_input("https://soundcloud.com/artist/my-song")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(
+			!classify_input("https://soundcloud.com/artist/sets/my-playlist")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(
+			classify_input("https://artist.bandcamp.com/track/cool-track")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(
+			!classify_input("https://artist.bandcamp.com/album/cool-album")
+				.unwrap()
+				.is_single_track()
+		);
+		assert!(classify_input("http://soundcloud.com/artist/song").is_err());
 	}
 }

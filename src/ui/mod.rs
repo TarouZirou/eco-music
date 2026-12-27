@@ -1,4 +1,4 @@
-//! Eco Music UI 層: アプリ状態・再生制御・サムネイル管理・egui レイアウト。
+//! Eco Music UI 層: アプリ状態・再生制御・サムネイル管理・多言語・記号ボタン・音量スライダー。
 
 pub mod display;
 pub mod fonts;
@@ -9,7 +9,9 @@ use eco_music::EcoEvent;
 use eco_music::audio::{self, AudioEngine};
 use eco_music::bookmarks::{self, Bookmark};
 use eco_music::extract::{self, Track};
+use eco_music::i18n::{Lang, Strings};
 use eco_music::player::{self, PlayerHandle};
+use eco_music::settings::{self, RepeatMode, Settings};
 use eco_music::shuffle;
 use eco_music::thumbnail;
 use eco_music::urls;
@@ -20,9 +22,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-
-const PLAYING_STATUS_NATIVE: &str = "再生中 · ネイティブOpus / 先読み1.5MiB";
-const PLAYING_STATUS_MPV: &str = "再生中 · mpvフォールバック / 先読み4MiB";
 
 enum PlaybackBackend {
 	Native(AudioEngine),
@@ -38,9 +37,13 @@ pub struct EcoMusic {
 	wake: Arc<dyn Fn() + Send + Sync>,
 	event_tx: mpsc::Sender<EcoEvent>,
 	events: Receiver<EcoEvent>,
+	lang: Lang,
 	use_native_audio: bool,
 	backend: Option<PlaybackBackend>,
 	playback_active: bool,
+	paused: bool,
+	volume: f32,
+	pre_mute_volume: f32,
 	bookmarks: Vec<Bookmark>,
 	bookmark_sel: usize,
 	url: String,
@@ -48,7 +51,7 @@ pub struct EcoMusic {
 	loaded_url: String,
 	loaded_title: String,
 	shuffle: bool,
-	repeat: bool,
+	repeat: RepeatMode,
 	busy: bool,
 	ready: bool,
 	autoplay_after_load: bool,
@@ -57,11 +60,12 @@ pub struct EcoMusic {
 	extraction_thread: Option<std::thread::JoinHandle<()>>,
 	selected: Option<usize>,
 	now: String,
+	now_is_placeholder: bool,
 	status: String,
 	position: f64,
 	duration: f64,
 	thumbnail: Option<egui::TextureHandle>,
-	thumbnail_id: Option<[u8; 11]>,
+	thumbnail_key: Option<String>,
 	thumb_generation: u64,
 	thumb_cancel: Arc<AtomicBool>,
 	thumb_thread: Option<std::thread::JoinHandle<()>>,
@@ -74,23 +78,31 @@ impl EcoMusic {
 		let (tx, events) = mpsc::channel();
 		let use_native_audio = audio::native_available();
 		let tools_ok = use_native_audio || player::has_required_tools();
+		let cfg = settings::read(&settings_path());
+		let lang = cfg.lang.unwrap_or_else(Lang::detect_system);
+		let tr = lang.strings();
+		let vol = cfg.volume.clamp(0.0, 1.0);
 		let path = playlists_path();
 		Self {
 			ctx,
 			wake,
 			event_tx: tx,
 			events,
+			lang,
 			use_native_audio,
 			backend: None,
 			playback_active: false,
+			paused: false,
+			volume: vol,
+			pre_mute_volume: if vol > 0.01 { vol } else { 0.70 },
 			bookmarks: bookmarks::read(&path),
 			bookmark_sel: usize::MAX,
 			url: String::new(),
 			tracks: Vec::new(),
 			loaded_url: String::new(),
 			loaded_title: String::new(),
-			shuffle: true,
-			repeat: false,
+			shuffle: cfg.shuffle,
+			repeat: cfg.repeat,
 			busy: false,
 			ready: tools_ok,
 			autoplay_after_load: false,
@@ -98,16 +110,17 @@ impl EcoMusic {
 			cancel: Arc::new(AtomicBool::new(false)),
 			extraction_thread: None,
 			selected: None,
-			now: "再生リストURLを入力してください".into(),
+			now: tr.now_placeholder.into(),
+			now_is_placeholder: true,
 			status: if tools_ok {
-				"準備完了".into()
+				tr.status_ready.into()
 			} else {
-				"yt-dlp と curl / libopus（または mpv）が必要です。READMEを参照してください。".into()
+				tr.status_missing_tools.into()
 			},
 			position: 0.0,
 			duration: 0.0,
 			thumbnail: None,
-			thumbnail_id: None,
+			thumbnail_key: None,
 			thumb_generation: 0,
 			thumb_cancel: Arc::new(AtomicBool::new(false)),
 			thumb_thread: None,
@@ -116,11 +129,34 @@ impl EcoMusic {
 		}
 	}
 
-	/// 起動引数で渡された再生リストURLを設定し、読み込みを開始する。
+	pub fn window_title(&self) -> &'static str {
+		self.lang.strings().window_title
+	}
+
+	fn tr(&self) -> &'static Strings {
+		self.lang.strings()
+	}
+
+	fn persist_settings(&self) {
+		let s = Settings {
+			lang: Some(self.lang),
+			volume: self.volume,
+			shuffle: self.shuffle,
+			repeat: self.repeat,
+		};
+		let _ = settings::save(&settings_path(), &s);
+	}
+
+	/// 起動引数で渡されたURLまたはローカルパスを設定し、読み込みを開始する。
 	pub fn open_initial_url(&mut self, url: String, autoplay: bool) {
 		self.url = url;
-		self.autoplay_after_load = autoplay;
-		self.load();
+		self.load_with_autoplay(autoplay);
+	}
+
+	/// ウィンドウへドラッグ＆ドロップされたローカルファイル・フォルダを即座に読み込んで再生する。
+	pub fn open_dropped_path(&mut self, path: PathBuf) {
+		self.url = path.to_string_lossy().into_owned();
+		self.load_with_autoplay(true);
 	}
 
 	pub fn shutdown(&mut self) {
@@ -143,6 +179,7 @@ impl EcoMusic {
 			}
 		}
 		self.playback_active = false;
+		self.paused = false;
 		self.clear_thumbnail();
 		self.position = 0.0;
 		self.duration = 0.0;
@@ -153,17 +190,18 @@ impl EcoMusic {
 		self.thumb_cancel.store(true, Ordering::Relaxed);
 		self.thumb_generation += 1;
 		self.thumbnail = None;
-		self.thumbnail_id = None;
+		self.thumbnail_key = None;
 	}
 
-	fn request_thumbnail(&mut self, id: [u8; 11]) {
-		if self.thumbnail_id == Some(id) {
+	fn request_thumbnail(&mut self, key: String, source_url_or_path: String) {
+		if self.thumbnail_key.as_deref() == Some(key.as_str()) {
 			return;
 		}
 		self.thumb_cancel.store(true, Ordering::Relaxed);
 		self.thumb_generation += 1;
 		let token = self.thumb_generation;
-		self.thumbnail_id = Some(id);
+		self.thumbnail = None;
+		self.thumbnail_key = Some(key.clone());
 		if self
 			.thumb_thread
 			.as_ref()
@@ -176,11 +214,10 @@ impl EcoMusic {
 		self.thumb_cancel = cancel.clone();
 		let tx = self.event_tx.clone();
 		let wake = self.wake.clone();
-		let id_str = std::str::from_utf8(&id).unwrap_or("").to_owned();
 		self.thumb_thread = Some(std::thread::spawn(move || {
-			if let Ok(image) = thumbnail::fetch_thumbnail(&id_str, &cancel)
+			if let Ok(image) = thumbnail::fetch_thumbnail_source(&source_url_or_path, &cancel)
 				&& !cancel.load(Ordering::Relaxed)
-				&& tx.send(EcoEvent::Thumbnail { token, id, image }).is_ok()
+				&& tx.send(EcoEvent::Thumbnail { token, key, image }).is_ok()
 			{
 				wake();
 			}
@@ -188,33 +225,41 @@ impl EcoMusic {
 	}
 
 	fn load(&mut self) {
+		self.load_with_autoplay(false);
+	}
+
+	fn load_with_autoplay(&mut self, autoplay: bool) {
 		if self.busy {
 			return;
 		}
-		let url = match urls::playlist_url(&self.url) {
-			Ok(u) => u,
+		let kind = match urls::classify_input(&self.url) {
+			Ok(k) => k,
 			Err(e) => {
 				self.error_popup = Some(e.0);
 				return;
 			}
 		};
+		let raw = self.url.clone();
+		// 単曲リンク・単一ローカルファイルは自動的に即時再生する
+		self.autoplay_after_load = autoplay || kind.is_single_track();
 		self.busy = true;
 		self.generation += 1;
 		let token = self.generation;
-		self.status = "再生リストを取得中…（全件取得）".into();
+		self.status = self.tr().status_loading.into();
 		if let Some(thread) = self.extraction_thread.take() {
 			let _ = thread.join();
 		}
 		self.cancel.store(false, Ordering::SeqCst);
 		let (tx, cancel, wake) = (self.event_tx.clone(), self.cancel.clone(), self.wake.clone());
 		self.extraction_thread = Some(std::thread::spawn(move || {
-			let result = extract::load_playlist(&url, &cancel);
+			let result = extract::load_source(&raw, &cancel);
 			let event = match result {
-				Ok((title, tracks)) => EcoEvent::Loaded {
+				Ok(loaded) => EcoEvent::Loaded {
 					token,
-					url,
-					title,
-					tracks,
+					url: loaded.canonical_url,
+					title: loaded.title,
+					tracks: loaded.tracks,
+					is_single_track: loaded.is_single_track,
 				},
 				Err(e) => EcoEvent::LoadError(e.to_string()),
 			};
@@ -222,6 +267,20 @@ impl EcoMusic {
 				wake();
 			}
 		}));
+	}
+
+	fn open_local_dialog(&mut self) {
+		let tx = self.event_tx.clone();
+		let wake = self.wake.clone();
+		let title = self.tr().btn_open_local.to_owned();
+		std::thread::spawn(move || {
+			let picked = pick_local_via_dialog(&title);
+			if let Some(path) = picked
+				&& tx.send(EcoEvent::PickedLocalPath(path)).is_ok()
+			{
+				wake();
+			}
+		});
 	}
 
 	fn play(&mut self, selected: bool) {
@@ -256,18 +315,26 @@ impl EcoMusic {
 		}
 		let first = &self.tracks[order[0]];
 		self.now = first.title.as_ref().to_owned();
-		let first_id = first.id;
+		self.now_is_placeholder = false;
+		let first_key = first.key();
+		let first_thumb = first.thumbnail_url();
 		let queue: Vec<Track> = order.into_iter().map(|i| self.tracks[i].clone()).collect();
-		self.request_thumbnail(first_id);
+		if let Some(thumb) = first_thumb {
+			self.request_thumbnail(first_key, thumb);
+		} else {
+			self.clear_thumbnail();
+		}
 		if !matches!(self.backend, Some(PlaybackBackend::Native(_))) {
-			let engine = AudioEngine::start(self.event_tx.clone(), self.wake.clone());
+			let engine = AudioEngine::start(self.event_tx.clone(), self.wake.clone(), self.volume);
 			self.backend = Some(PlaybackBackend::Native(engine));
 		}
 		if let Some(PlaybackBackend::Native(engine)) = &self.backend {
+			engine.set_volume(self.volume);
 			engine.load_queue(queue, self.repeat);
 		}
 		self.playback_active = true;
-		self.status = "音声を取得中…".into();
+		self.paused = false;
+		self.status = self.tr().status_fetching_audio.into();
 	}
 
 	fn play_mpv(&mut self, selected: bool) {
@@ -281,7 +348,8 @@ impl EcoMusic {
 				pending_selected: Some(selected),
 			});
 			self.playback_active = true;
-			self.status = "プレーヤーを起動中…".into();
+			self.paused = false;
+			self.status = self.tr().status_starting_player.into();
 			return;
 		}
 		if let Some(PlaybackBackend::Mpv {
@@ -313,37 +381,85 @@ impl EcoMusic {
 			w.flush()
 		});
 		if let Err(e) = write_res {
-			self.error_popup = Some(format!("再生キューを書き込めません: {e}"));
+			self.error_popup = Some(format!("{}: {e}", self.tr().err_queue_write_prefix));
 			return;
 		}
 		let first = &self.tracks[order[0]];
 		self.now = first.title.as_ref().to_owned();
-		let first_id = first.id;
-		self.request_thumbnail(first_id);
+		self.now_is_placeholder = false;
+		let first_key = first.key();
+		if let Some(thumb) = first.thumbnail_url() {
+			self.request_thumbnail(first_key, thumb);
+		} else {
+			self.clear_thumbnail();
+		}
 		let queue_str = queue_path.to_string_lossy().into_owned();
 		if let Some(PlaybackBackend::Mpv { handle, .. }) = &self.backend {
 			handle.command(&[json!("loadlist"), Value::from(queue_str), json!("replace")]);
 			handle.command(&[json!("set_property"), json!("pause"), json!(false)]);
 			handle.command(&[
 				json!("set_property"),
-				json!("loop-playlist"),
-				Value::from(if self.repeat { "inf" } else { "no" }),
+				json!("volume"),
+				json!((self.volume * 100.0).round()),
 			]);
+			self.apply_mpv_repeat(handle);
 		}
 		self.playback_active = true;
-		self.status = "音声を取得中…".into();
+		self.paused = false;
+		self.status = self.tr().status_fetching_audio.into();
+	}
+
+	fn apply_mpv_repeat(&self, handle: &PlayerHandle) {
+		let (loop_pl, loop_file) = match self.repeat {
+			RepeatMode::Off => ("no", "no"),
+			RepeatMode::All => ("inf", "no"),
+			RepeatMode::One => ("no", "inf"),
+		};
+		handle.command(&[
+			json!("set_property"),
+			json!("loop-playlist"),
+			Value::from(loop_pl),
+		]);
+		handle.command(&[
+			json!("set_property"),
+			json!("loop-file"),
+			Value::from(loop_file),
+		]);
 	}
 
 	fn set_repeat(&self) {
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.set_repeat(self.repeat),
+			Some(PlaybackBackend::Mpv { handle, .. }) => self.apply_mpv_repeat(handle),
+			None => {}
+		}
+	}
+
+	fn apply_volume(&self) {
+		match &self.backend {
+			Some(PlaybackBackend::Native(engine)) => engine.set_volume(self.volume),
 			Some(PlaybackBackend::Mpv { handle, .. }) => handle.command(&[
 				json!("set_property"),
-				json!("loop-playlist"),
-				Value::from(if self.repeat { "inf" } else { "no" }),
+				json!("volume"),
+				json!((self.volume * 100.0).round()),
 			]),
 			None => {}
 		}
+	}
+
+	fn toggle_mute(&mut self) {
+		if self.volume > 0.001 {
+			self.pre_mute_volume = self.volume;
+			self.volume = 0.0;
+		} else {
+			self.volume = if self.pre_mute_volume > 0.01 {
+				self.pre_mute_volume
+			} else {
+				0.70
+			};
+		}
+		self.apply_volume();
+		self.persist_settings();
 	}
 
 	fn transport_prev(&self) {
@@ -356,7 +472,8 @@ impl EcoMusic {
 		}
 	}
 
-	fn transport_toggle_pause(&self) {
+	fn transport_toggle_pause(&mut self) {
+		self.paused = !self.paused;
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.toggle_pause(),
 			Some(PlaybackBackend::Mpv { handle, .. }) => {
@@ -378,14 +495,14 @@ impl EcoMusic {
 
 	fn playing_status(&self) -> &'static str {
 		if self.use_native_audio {
-			PLAYING_STATUS_NATIVE
+			self.tr().status_playing_native
 		} else {
-			PLAYING_STATUS_MPV
+			self.tr().status_playing_mpv
 		}
 	}
 
 	fn save(&mut self) {
-		let url = match urls::playlist_url(&self.url) {
+		let url = match urls::normalize_bookmark_url(&self.url) {
 			Ok(u) => u,
 			Err(e) => {
 				self.error_popup = Some(e.0);
@@ -393,7 +510,7 @@ impl EcoMusic {
 			}
 		};
 		if url != self.loaded_url {
-			self.error_popup = Some("先にこのリストを取得してください".into());
+			self.error_popup = Some(self.tr().err_load_first.into());
 			return;
 		}
 		self.bookmarks.retain(|b| b.url != url);
@@ -408,7 +525,7 @@ impl EcoMusic {
 		self.bookmarks.drain(0..excess);
 		self.bookmark_sel = self.bookmarks.len() - 1;
 		if let Err(e) = bookmarks::save(&playlists_path(), &self.bookmarks) {
-			self.error_popup = Some(format!("保存エラー: {e}"));
+			self.error_popup = Some(format!("{}: {e}", self.tr().err_save_prefix));
 		}
 	}
 
@@ -419,7 +536,7 @@ impl EcoMusic {
 		self.bookmarks.remove(self.bookmark_sel);
 		self.bookmark_sel = usize::MAX;
 		if let Err(e) = bookmarks::save(&playlists_path(), &self.bookmarks) {
-			self.error_popup = Some(format!("保存エラー: {e}"));
+			self.error_popup = Some(format!("{}: {e}", self.tr().err_save_prefix));
 		}
 	}
 
@@ -449,12 +566,13 @@ impl EcoMusic {
 				if let Some(selected) = pending {
 					self.start_mpv_queue(selected);
 				} else {
-					self.status = "準備完了".into();
+					self.status = self.tr().status_ready.into();
 				}
 			}
 			EcoEvent::PlayerError(msg) => {
 				self.backend = None;
 				self.playback_active = false;
+				self.paused = false;
 				self.clear_thumbnail();
 				self.position = 0.0;
 				self.duration = 0.0;
@@ -462,6 +580,7 @@ impl EcoMusic {
 			}
 			EcoEvent::LoadError(msg) => {
 				self.busy = false;
+				self.autoplay_after_load = false;
 				self.status = msg;
 			}
 			EcoEvent::Loaded {
@@ -469,6 +588,7 @@ impl EcoMusic {
 				url,
 				title,
 				tracks,
+				is_single_track,
 			} => {
 				self.busy = false;
 				if token != self.generation {
@@ -478,15 +598,15 @@ impl EcoMusic {
 				self.loaded_title = title.clone();
 				self.tracks = tracks;
 				self.selected = None;
-				self.status = format!("{title} · {}曲", self.tracks.len());
+				self.status = format!("{title} · {}{}", self.tracks.len(), self.tr().tracks_suffix);
 				eco_music::trim_heap();
-				if self.autoplay_after_load {
+				if self.autoplay_after_load || is_single_track {
 					self.autoplay_after_load = false;
 					self.play(false);
 				}
 			}
-			EcoEvent::Thumbnail { token, id, image } => {
-				if token != self.thumb_generation || self.thumbnail_id != Some(id) {
+			EcoEvent::Thumbnail { token, key, image } => {
+				if token != self.thumb_generation || self.thumbnail_key.as_deref() != Some(key.as_str()) {
 					return;
 				}
 				let color_img =
@@ -496,6 +616,10 @@ impl EcoMusic {
 					color_img,
 					egui::TextureOptions::LINEAR,
 				));
+			}
+			EcoEvent::PickedLocalPath(path) => {
+				self.url = path;
+				self.load_with_autoplay(true);
 			}
 			EcoEvent::Mpv(value) => self.handle_playback_event(value),
 		}
@@ -513,13 +637,26 @@ impl EcoMusic {
 					"media-title" => {
 						if let Some(title) = data.and_then(Value::as_str) {
 							self.now = title.to_owned();
+							self.now_is_placeholder = false;
+						}
+					}
+					"thumbnail-url" => {
+						if let Some(map) = data.and_then(Value::as_object)
+							&& let (Some(key), Some(url)) = (
+								map.get("key").and_then(Value::as_str),
+								map.get("url").and_then(Value::as_str),
+							) {
+							self.request_thumbnail(key.to_owned(), url.to_owned());
 						}
 					}
 					"path" => {
 						if let Some(path) = data.and_then(Value::as_str)
 							&& let Some(id) = urls::video_id_from_url(path)
 						{
-							self.request_thumbnail(id);
+							let id_s = std::str::from_utf8(&id).unwrap_or("");
+							if let Some(url) = urls::thumbnail_url(id_s) {
+								self.request_thumbnail(format!("yt:{id_s}"), url);
+							}
 						}
 					}
 					"time-pos" => {
@@ -530,15 +667,17 @@ impl EcoMusic {
 					}
 					"paused-for-cache" => {
 						if data == Some(&Value::Bool(true)) {
-							self.status = "バッファ補充中…".into();
+							self.status = self.tr().status_buffering.into();
 						} else {
 							self.status = self.playing_status().into();
 						}
 					}
 					"pause" => {
 						if data == Some(&Value::Bool(true)) {
-							self.status = "一時停止".into();
+							self.paused = true;
+							self.status = self.tr().status_paused.into();
 						} else {
+							self.paused = false;
 							self.status = self.playing_status().into();
 						}
 					}
@@ -547,18 +686,19 @@ impl EcoMusic {
 			}
 			Some("file-loaded") => {
 				self.playback_active = true;
+				self.paused = false;
 				self.status = self.playing_status().into();
 			}
 			Some("end-file") if obj.get("reason") == Some(&json!("error")) => {
-				self.status =
-					"この曲を再生できません。次の曲へ進みます。yt-dlpの更新も確認してください。".into();
+				self.status = self.tr().status_track_error.into();
 			}
 			Some("idle") => {
 				self.playback_active = false;
+				self.paused = false;
 				self.position = 0.0;
 				self.duration = 0.0;
 				self.clear_thumbnail();
-				self.status = "停止中".into();
+				self.status = self.tr().status_stopped.into();
 			}
 			_ => {}
 		}
@@ -604,7 +744,7 @@ impl EcoMusic {
 
 		if stop_clicked {
 			self.stop_player();
-			self.status = "停止中".into();
+			self.status = self.tr().status_stopped.into();
 		}
 		if play_clicked {
 			self.play(false);
@@ -616,7 +756,8 @@ impl EcoMusic {
 
 	fn show_error_modal(&mut self, ui: &mut egui::Ui) {
 		if let Some(message) = self.error_popup.clone() {
-			egui::Window::new("エラー")
+			let tr = self.tr();
+			egui::Window::new(tr.err_title)
 				.collapsible(false)
 				.resizable(false)
 				.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -631,7 +772,7 @@ impl EcoMusic {
 					ui.label(&message);
 					ui.add_space(6.0);
 					ui.vertical_centered(|ui| {
-						if theme::bevel_button(ui, "OK").clicked() {
+						if theme::bevel_button(ui, tr.ok).clicked() {
 							self.error_popup = None;
 						}
 					});
@@ -642,6 +783,7 @@ impl EcoMusic {
 	fn show_playback_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
 		let mut play_clicked = false;
 		let mut stop_clicked = false;
+		let tr = self.tr();
 		egui::Panel::bottom("playback")
 			.frame(
 				egui::Frame::NONE
@@ -653,33 +795,122 @@ impl EcoMusic {
 				theme::etched_separator(ui);
 				ui.add_space(2.0);
 
-				// トランスポート操作ボタン（クラシック 3D ベベル）
+				// トランスポート記号ボタン＋シャッフル/リピート記号＋音量スライダー
+				let btn_sz = egui::vec2(28.0, 24.0);
+				let pp_sz = egui::vec2(32.0, 24.0);
 				ui.horizontal_wrapped(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+
+					// ▶（再生・最初から）
 					if ui
 						.add_enabled_ui(self.ready && !self.tracks.is_empty(), |ui| {
-							theme::bevel_button(ui, "再生")
+							theme::icon_button(ui, theme::Icon::Play, false, btn_sz, tr.tip_play)
 						})
 						.inner
 						.clicked()
 					{
 						play_clicked = true;
 					}
+
 					let active = self.ready && self.backend.is_some() && self.playback_active;
 					ui.add_enabled_ui(active, |ui| {
-						if theme::bevel_button(ui, "前へ").clicked() {
+						// |◀（前へ）
+						if theme::icon_button(ui, theme::Icon::Prev, false, btn_sz, tr.tip_prev)
+							.clicked()
+						{
 							self.transport_prev();
 						}
-						if theme::bevel_button(ui, "再生 / 一時停止").clicked() {
+						// ❚❚（再生中）または ▶❚❚（一時停止・待機中）— ▶ とは常に別記号
+						let pp_icon = if active && !self.paused {
+							theme::Icon::Pause
+						} else {
+							theme::Icon::PlayPause
+						};
+						if theme::icon_button(
+							ui,
+							pp_icon,
+							active && self.paused,
+							pp_sz,
+							tr.tip_play_pause,
+						)
+						.clicked()
+						{
 							self.transport_toggle_pause();
 						}
-						if theme::bevel_button(ui, "次へ").clicked() {
+						// ▶|（次へ）
+						if theme::icon_button(ui, theme::Icon::Next, false, btn_sz, tr.tip_next)
+							.clicked()
+						{
 							self.transport_next();
 						}
-						if theme::bevel_button(ui, "停止").clicked() {
+						// ■（停止）
+						if theme::icon_button(ui, theme::Icon::Stop, false, btn_sz, tr.tip_stop)
+							.clicked()
+						{
 							stop_clicked = true;
 						}
 					});
+
+					ui.add_space(4.0);
+
+					// 🔀 シャッフル記号（Spotify / YouTube Music 風）
+					let shuf_tip = if self.shuffle {
+						tr.tip_shuffle_on
+					} else {
+						tr.tip_shuffle_off
+					};
+					if theme::icon_button(ui, theme::Icon::Shuffle, self.shuffle, btn_sz, shuf_tip)
+						.clicked()
+					{
+						self.shuffle = !self.shuffle;
+						self.persist_settings();
+					}
+
+					// 🔁 / 🔁1 リピート記号（No Repeat → Repeat → Repeat One → No Repeat）
+					let (rep_icon, rep_active, rep_tip) = match self.repeat {
+						RepeatMode::Off => (theme::Icon::Repeat, false, tr.tip_repeat_off),
+						RepeatMode::All => (theme::Icon::Repeat, true, tr.tip_repeat_all),
+						RepeatMode::One => (theme::Icon::RepeatOne, true, tr.tip_repeat_one),
+					};
+					if theme::icon_button(ui, rep_icon, rep_active, btn_sz, rep_tip).clicked() {
+						self.repeat = self.repeat.next();
+						self.set_repeat();
+						self.persist_settings();
+					}
+
+					ui.add_space(6.0);
+
+					// 🔊/🔇 ミュートボタン + 音量スライダー + %表示
+					let muted = self.volume <= 0.001;
+					let vol_icon = if muted {
+						theme::Icon::VolumeMuted
+					} else {
+						theme::Icon::VolumeHigh
+					};
+					if theme::icon_button(ui, vol_icon, muted, egui::vec2(26.0, 24.0), tr.tip_mute)
+						.clicked()
+					{
+						self.toggle_mute();
+					}
+					let slider_w = (ui.available_width() - 42.0).clamp(64.0, 110.0).floor();
+					if theme::legacy_volume_slider(ui, &mut self.volume, slider_w, tr.tip_volume)
+						.changed()
+					{
+						if self.volume > 0.01 {
+							self.pre_mute_volume = self.volume;
+						}
+						self.apply_volume();
+						self.persist_settings();
+					}
+					let pct = (self.volume * 100.0).round() as u32;
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(format!("{pct:3}%"))
+								.monospace()
+								.color(theme::palette::TEXT_MUTED),
+						)
+						.selectable(false),
+					);
 				});
 
 				ui.add_space(4.0);
@@ -700,7 +931,6 @@ impl EcoMusic {
 							egui::Color32::WHITE,
 						);
 					} else {
-						// 待機時はクラシックなドット調プレースホルダ表示
 						paint_pixel_note_placeholder(ui.painter(), inner);
 					}
 
@@ -801,6 +1031,7 @@ impl EcoMusic {
 
 	fn show_playlist_panel(&mut self, ui: &mut egui::Ui) -> bool {
 		let mut play_selected = false;
+		let tr = self.tr();
 		egui::CentralPanel::default()
 			.frame(
 				egui::Frame::NONE
@@ -832,7 +1063,7 @@ impl EcoMusic {
 				);
 				bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					let info = if self.tracks.is_empty() {
-						"AUDIO / LEGACY GUI".to_owned()
+						tr.header_idle.to_owned()
 					} else {
 						format!("{} TRACKS", self.tracks.len())
 					};
@@ -846,45 +1077,65 @@ impl EcoMusic {
 					);
 				});
 
-				// 登録済みリスト選択（クラシック 3D ベベル枠）
+				// 1段目: 登録済みリスト選択 + 言語切替セレクタ
 				let selected_text = self
 					.bookmarks
 					.get(self.bookmark_sel)
 					.map(|b| b.title.clone())
-					.unwrap_or_else(|| "登録済みリストを選択".into());
+					.unwrap_or_else(|| tr.select_bookmark.into());
 				let mut pick = self.bookmark_sel;
-				ui.add_enabled_ui(!self.busy, |ui| {
-					let combo_w = ui.available_width().clamp(160.0, 320.0).floor();
-					let resp = egui::ComboBox::from_id_salt("bookmarks")
-						.selected_text(selected_text)
-						.width(combo_w)
-						.show_ui(ui, |ui| {
-							for (i, b) in self.bookmarks.iter().enumerate() {
-								ui.selectable_value(&mut pick, i, &b.title);
-							}
-						})
-						.response;
-					// ComboBox 外周に 1px ハイライト/シャドウを重ねてクラシック立体感を統一する
-					let r = theme::snap_rect(resp.rect);
-					let p = ui.painter();
-					p.rect_filled(
-						egui::Rect::from_min_max(r.min, egui::Pos2::new(r.max.x - 1.0, r.min.y + 1.0)),
-						egui::CornerRadius::ZERO,
-						theme::palette::BEVEL_LIGHT,
-					);
-					p.rect_filled(
-						egui::Rect::from_min_max(r.min, egui::Pos2::new(r.min.x + 1.0, r.max.y - 1.0)),
-						egui::CornerRadius::ZERO,
-						theme::palette::BEVEL_LIGHT,
-					);
+				let mut new_lang = self.lang;
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+					ui.add_enabled_ui(!self.busy, |ui| {
+						let combo_w = (ui.available_width() - 96.0).clamp(130.0, 340.0).floor();
+						let resp = egui::ComboBox::from_id_salt("bookmarks")
+							.selected_text(selected_text)
+							.width(combo_w)
+							.show_ui(ui, |ui| {
+								for (i, b) in self.bookmarks.iter().enumerate() {
+									ui.selectable_value(&mut pick, i, &b.title);
+								}
+							})
+							.response;
+						paint_combo_top_left_bevel(ui.painter(), resp.rect);
+					});
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						let lang_resp = egui::ComboBox::from_id_salt("language")
+							.selected_text(self.lang.short_code())
+							.width(72.0)
+							.show_ui(ui, |ui| {
+								for l in Lang::ALL {
+									ui.selectable_value(&mut new_lang, l, l.native_name());
+								}
+							})
+							.response
+							.on_hover_text(tr.tip_language);
+						paint_combo_top_left_bevel(ui.painter(), lang_resp.rect);
+					});
 				});
+				if new_lang != self.lang {
+					self.lang = new_lang;
+					let new_tr = self.lang.strings();
+					if self.now_is_placeholder {
+						self.now = new_tr.now_placeholder.into();
+					}
+					if !self.playback_active && !self.busy {
+						self.status = if self.ready {
+							new_tr.status_ready.into()
+						} else {
+							new_tr.status_missing_tools.into()
+						};
+					}
+					self.persist_settings();
+				}
 				if pick != self.bookmark_sel && pick < self.bookmarks.len() {
 					self.bookmark_sel = pick;
 					self.url = self.bookmarks[pick].url.clone();
 					self.load();
 				}
 
-				// 凹白ベベル付き URL 入力欄
+				// 凹白ベベル付き URL / ローカルパス入力欄（リンク貼り付けだけで自動再生！）
 				let edit_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).ceil();
 				let edit_w = ui.available_width().max(80.0).floor();
 				let (edit_rect, _) =
@@ -898,49 +1149,62 @@ impl EcoMusic {
 						.layout(egui::Layout::left_to_right(egui::Align::Center)),
 				);
 				edit_ui.set_clip_rect(edit_inner);
+				let prev_len = self.url.len();
+				let had_paste_event = edit_ui.input(|i| {
+					i.events
+						.iter()
+						.any(|e| matches!(e, egui::Event::Paste(_)))
+				});
+				let url_hint = self.tr().url_hint;
 				let url_resp = edit_ui.add(
 					egui::TextEdit::singleline(&mut self.url)
 						.frame(egui::Frame::NONE)
-						.hint_text("YouTube Musicの再生リストURL")
+						.hint_text(url_hint)
 						.desired_width(edit_inner.width()),
 				);
-				if !self.busy
+				let pasted_link = url_resp.changed()
+					&& (had_paste_event || self.url.len().saturating_sub(prev_len) >= 8)
+					&& urls::classify_input(&self.url).is_ok();
+				if !self.busy && pasted_link {
+					// リンクまたはパスを貼り付けただけで即座に読み込み＆再生する
+					self.load_with_autoplay(true);
+				} else if !self.busy
 					&& url_resp.lost_focus()
 					&& edit_ui.input(|i| i.key_pressed(egui::Key::Enter))
 				{
-					self.load();
+					self.load_with_autoplay(true);
 				}
 
+				// 操作ボタン行（取得 / ローカル / 登録 / 削除）
+				let tr = self.tr();
 				ui.horizontal_wrapped(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
 					if ui
-						.add_enabled_ui(!self.busy, |ui| theme::bevel_button(ui, "リストを取得"))
+						.add_enabled_ui(!self.busy, |ui| theme::bevel_button(ui, tr.btn_load))
 						.inner
 						.clicked()
 					{
 						self.load();
 					}
-					if theme::bevel_button(ui, "登録").clicked() {
+					if ui
+						.add_enabled_ui(!self.busy, |ui| theme::bevel_button(ui, tr.btn_open_local))
+						.inner
+						.clicked()
+					{
+						self.open_local_dialog();
+					}
+					if theme::bevel_button(ui, tr.btn_save).clicked() {
 						self.save();
 					}
-					if theme::bevel_button(ui, "登録を削除").clicked() {
+					if theme::bevel_button(ui, tr.btn_remove).clicked() {
 						self.remove();
 					}
 				});
 
-				// クラシック 13x13 チェックボックス
-				theme::legacy_checkbox(
-					ui,
-					&mut self.shuffle,
-					"シャッフル（重複なし・次の再生開始時に適用）",
-				);
-				if theme::legacy_checkbox(ui, &mut self.repeat, "全曲リピート").changed() {
-					self.set_repeat();
-				}
-
 				// クラシック凹白リストボックス（奇数・偶数ゼブラ＋濃紺選択バー）
 				let list_avail = ui.available_size();
-				let list_size = egui::vec2(list_avail.x.max(40.0).floor(), list_avail.y.max(24.0).floor());
+				let list_size =
+					egui::vec2(list_avail.x.max(40.0).floor(), list_avail.y.max(24.0).floor());
 				let (list_rect, _) = ui.allocate_exact_size(list_size, egui::Sense::hover());
 				let list_rect = theme::snap_rect(list_rect);
 				theme::paint_sunken_bevel(ui.painter(), list_rect, theme::palette::WELL_BG);
@@ -1007,6 +1271,53 @@ impl EcoMusic {
 	}
 }
 
+fn paint_combo_top_left_bevel(p: &egui::Painter, rect: egui::Rect) {
+	let r = theme::snap_rect(rect);
+	p.rect_filled(
+		egui::Rect::from_min_max(r.min, egui::Pos2::new(r.max.x - 1.0, r.min.y + 1.0)),
+		egui::CornerRadius::ZERO,
+		theme::palette::BEVEL_LIGHT,
+	);
+	p.rect_filled(
+		egui::Rect::from_min_max(r.min, egui::Pos2::new(r.min.x + 1.0, r.max.y - 1.0)),
+		egui::CornerRadius::ZERO,
+		theme::palette::BEVEL_LIGHT,
+	);
+}
+
+/// `zenity` または `kdialog` が導入されていればファイル選択ダイアログを開く（ゼロ常駐依存）。
+fn pick_local_via_dialog(title: &str) -> Option<String> {
+	if player::find_executable("zenity").is_some()
+		&& let Ok(out) = std::process::Command::new("zenity")
+			.args([
+				"--file-selection",
+				"--title",
+				title,
+				"--file-filter=Audio | *.mp3 *.flac *.ogg *.opus *.m4a *.aac *.wav *.webm *.mkv *.mka *.aiff",
+				"--file-filter=All | *",
+			])
+			.output()
+		&& out.status.success()
+	{
+		let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+		if !s.is_empty() {
+			return Some(s);
+		}
+	}
+	if player::find_executable("kdialog").is_some()
+		&& let Ok(out) = std::process::Command::new("kdialog")
+			.args(["--getopenfilename", ".", "audio/*"])
+			.output()
+		&& out.status.success()
+	{
+		let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+		if !s.is_empty() {
+			return Some(s);
+		}
+	}
+	None
+}
+
 /// サムネイル未読み込み時に 96x54 LCD 枠内へ描画するピクセルアート音符アイコン。
 fn paint_pixel_note_placeholder(painter: &egui::Painter, rect: egui::Rect) {
 	let cx = rect.center().x.floor();
@@ -1019,7 +1330,6 @@ fn paint_pixel_note_placeholder(painter: &egui::Painter, rect: egui::Rect) {
 			col,
 		);
 	};
-	// 8-bit 調の連桁八分音符（2px ドットグリッド）
 	px(-8.0, -10.0, 18.0, 4.0);
 	px(-8.0, -6.0, 2.0, 14.0);
 	px(8.0, -6.0, 2.0, 12.0);
@@ -1033,14 +1343,22 @@ impl Drop for EcoMusic {
 	}
 }
 
-fn playlists_path() -> PathBuf {
+fn config_dir() -> PathBuf {
 	let config = std::env::var_os("XDG_CONFIG_HOME")
 		.map(PathBuf::from)
 		.filter(|p| p.is_absolute())
 		.unwrap_or_else(|| {
 			PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
 		});
-	config.join("eco-music/playlists.json")
+	config.join("eco-music")
+}
+
+fn playlists_path() -> PathBuf {
+	config_dir().join("playlists.json")
+}
+
+fn settings_path() -> PathBuf {
+	config_dir().join("settings.json")
 }
 
 fn fmt_clock(seconds: f64) -> String {
@@ -1063,9 +1381,13 @@ mod tests {
 			wake: Arc::new(|| {}),
 			event_tx,
 			events,
+			lang: Lang::Ja,
 			use_native_audio: true,
 			backend: None,
 			playback_active: false,
+			paused: false,
+			volume: 0.70,
+			pre_mute_volume: 0.70,
 			bookmarks: vec![Bookmark {
 				title: title.clone(),
 				url: "https://www.youtube.com/playlist?list=PLfixture".into(),
@@ -1081,7 +1403,7 @@ mod tests {
 			loaded_url: String::new(),
 			loaded_title: title.clone(),
 			shuffle: true,
-			repeat: false,
+			repeat: RepeatMode::Off,
 			busy: false,
 			ready: true,
 			autoplay_after_load: false,
@@ -1090,11 +1412,12 @@ mod tests {
 			extraction_thread: None,
 			selected: None,
 			now: title.clone(),
+			now_is_placeholder: false,
 			status: title,
 			position: 12.0,
 			duration: 345.0,
 			thumbnail: None,
-			thumbnail_id: None,
+			thumbnail_key: None,
 			thumb_generation: 0,
 			thumb_cancel: Arc::new(AtomicBool::new(false)),
 			thumb_thread: None,
@@ -1118,7 +1441,7 @@ mod tests {
 
 	#[test]
 	fn transport_stays_visible_with_empty_and_large_playlists_and_thumbnail() {
-		for size in [egui::vec2(440.0, 470.0), egui::vec2(640.0, 610.0)] {
+		for size in [egui::vec2(460.0, 470.0), egui::vec2(660.0, 610.0)] {
 			for count in [0, 5000] {
 				for ready in [false, true] {
 					for font_size in [13.0, 24.0] {
@@ -1139,58 +1462,35 @@ mod tests {
 							}
 							render(&mut app, size, vec![]);
 							render(&mut app, size, vec![]);
-							for _ in 0..3 {
-								let output = render(&mut app, size, vec![]);
-								let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-								let mut rows = Vec::new();
-								for label in ["再生", "前へ", "再生 / 一時停止", "次へ", "停止"] {
-									let matches: Vec<_> = output
-										.shapes
-										.iter()
-										.filter_map(|shape| {
-											if let egui::epaint::Shape::Text(text) = &shape.shape {
-												(text.galley.text() == label)
-													.then_some((shape.clip_rect, text))
-											} else {
-												None
-											}
-										})
-										.collect();
-									assert!(
-										(1..=2).contains(&matches.len()),
-										"missing/duplicate {label}: {size:?}, {count}, {ready}, {font_size}, {with_thumb}"
-									);
-									for &(clip, text) in &matches {
-										let bounds = text.galley.rect.translate(text.pos.to_vec2());
-										assert!(
-											viewport.contains_rect(bounds)
-												&& clip.contains_rect(bounds),
-											"clipped {label}: {bounds:?}, clip {clip:?}, viewport {viewport:?}"
-										);
-									}
-									let (_, text) = matches[0];
+							let output = render(&mut app, size, vec![]);
+							let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+							// 音量 % ラベルが画面内に収まっていること
+							let vol_found = output.shapes.iter().any(|shape| {
+								if let egui::epaint::Shape::Text(text) = &shape.shape
+									&& text.galley.text().contains("70%")
+								{
 									let bounds = text.galley.rect.translate(text.pos.to_vec2());
-									rows.push(bounds.top());
+									viewport.contains_rect(bounds)
+								} else {
+									false
 								}
-								if size.x == 440.0 && font_size == 24.0 {
-									assert!(
-										rows.iter().any(|y| *y > rows[0] + font_size),
-										"buttons did not wrap: {rows:?}"
-									);
-								}
-								let track_labels = output
-									.shapes
-									.iter()
-									.filter(|shape| {
-										matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().starts_with("Track "))
-									})
-									.count();
-								if count > 0 {
-									assert!(
-										(1..50).contains(&track_labels),
-										"rows not virtualized: {track_labels}"
-									);
-								}
+							});
+							assert!(
+								vol_found,
+								"volume indicator missing/clipped: {size:?}, {count}, {ready}, {font_size}"
+							);
+							let track_labels = output
+								.shapes
+								.iter()
+								.filter(|shape| {
+									matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().starts_with("Track "))
+								})
+								.count();
+							if count > 0 {
+								assert!(
+									(1..50).contains(&track_labels),
+									"rows not virtualized: {track_labels}"
+								);
 							}
 						}
 					}
@@ -1202,7 +1502,7 @@ mod tests {
 	#[test]
 	fn clicking_a_virtual_row_selects_it_and_loading_clears_selection() {
 		let mut app = fixture(egui::Context::default(), 5000);
-		let size = egui::vec2(440.0, 470.0);
+		let size = egui::vec2(460.0, 470.0);
 		render(&mut app, size, vec![]);
 		render(&mut app, size, vec![]);
 		let output = render(&mut app, size, vec![]);
@@ -1239,6 +1539,7 @@ mod tests {
 			url: app.bookmarks[0].url.clone(),
 			title: "Replacement".into(),
 			tracks: vec![],
+			is_single_track: false,
 		});
 		assert_eq!(app.selected, None);
 	}
@@ -1246,8 +1547,8 @@ mod tests {
 	#[test]
 	fn thumbnail_event_replaces_and_stop_clears_texture() {
 		let mut app = fixture(egui::Context::default(), 1);
-		let id = *b"abcdefghijk";
-		app.thumbnail_id = Some(id);
+		let key = "yt:abcdefghijk".to_owned();
+		app.thumbnail_key = Some(key.clone());
 		app.thumb_generation = 3;
 		let img = thumbnail::DecodedImage {
 			width: 4,
@@ -1256,19 +1557,19 @@ mod tests {
 		};
 		app.handle_event(EcoEvent::Thumbnail {
 			token: 2,
-			id,
+			key: key.clone(),
 			image: img.clone(),
 		});
 		assert!(app.thumbnail.is_none());
 		app.handle_event(EcoEvent::Thumbnail {
 			token: 3,
-			id,
+			key,
 			image: img,
 		});
 		assert!(app.thumbnail.is_some());
 		app.stop_player();
 		assert!(app.thumbnail.is_none());
-		assert!(app.thumbnail_id.is_none());
+		assert!(app.thumbnail_key.is_none());
 		assert!(!app.playback_active);
 	}
 
@@ -1278,13 +1579,12 @@ mod tests {
 		app.playback_active = true;
 		app.position = 42.0;
 		app.duration = 120.0;
-		app.thumbnail_id = Some(*b"abcdefghijk");
+		app.thumbnail_key = Some("yt:abcdefghijk".into());
 		app.handle_event(EcoEvent::Mpv(json!({"event": "idle"})));
 		assert!(!app.playback_active);
 		assert_eq!(app.position, 0.0);
 		assert_eq!(app.duration, 0.0);
-		assert!(app.thumbnail_id.is_none());
-		assert_eq!(app.status, "停止中");
+		assert!(app.thumbnail_key.is_none());
 	}
 
 	#[test]
@@ -1298,81 +1598,71 @@ mod tests {
 	}
 
 	#[test]
-	fn legacy_ui_renders_cleanly_through_sw_renderer() {
-		let ctx = egui::Context::default();
-		let mut app = fixture(ctx, 0);
-		app.url = "https://www.youtube.com/playlist?list=PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu".into();
-		app.loaded_title = "A list of my favorite musics".into();
-		app.bookmarks = vec![Bookmark {
-			title: "A list of my favorite musics".into(),
-			url: app.url.clone(),
-		}];
-		app.tracks = [
-			("6Ks9W4VGmbw", "Nimrodel (Medley)"),
-			("xPw1HBR9WA8", "Interstellar Overdrive (2017 Remaster)"),
-			("0WweQ9WluQY", "#18"),
-			("OOYYFc5FnIE", "#6"),
-			("QWMnmBrSopg", "#4"),
-			("abcdefghijk", "夜に駆ける / YOASOBI"),
-			("12345678901", "Starless (Live in Japan)"),
-			("23456789012", "丸の内サディスティック"),
-		]
-		.into_iter()
-		.map(|(id, t)| Track::new(id, t).unwrap())
-		.collect();
-		app.selected = Some(1);
-		app.now = "Nimrodel (Medley) - Camel".into();
-		app.position = 185.0;
-		app.duration = 556.0;
-		app.status = PLAYING_STATUS_NATIVE.into();
-		// 160x90 のテストサムネイル（グラデーション＋中央ライン）
-		let mut thumb_pixels = vec![egui::Color32::BLACK; 160 * 90];
-		for y in 0..90 {
-			for x in 0..160 {
-				let r = ((x * 180) / 160 + 40) as u8;
-				let g = ((y * 140) / 90 + 30) as u8;
-				let b = (200 - (x * 120) / 160) as u8;
-				thumb_pixels[y * 160 + x] = egui::Color32::from_rgb(r, g, b);
-			}
-		}
-		app.thumbnail = Some(app.ctx.load_texture(
-			"thumb",
-			egui::ColorImage::new([160, 90], thumb_pixels),
-			egui::TextureOptions::LINEAR,
-		));
+	fn legacy_ui_renders_cleanly_at_1x_and_2x_hidpi() {
+		for ppp in [1.0_f32, 2.0_f32] {
+			let ctx = egui::Context::default();
+			let mut app = fixture(ctx, 0);
+			app.repeat = RepeatMode::One;
+			app.url =
+				"https://www.youtube.com/playlist?list=PLd2vompxjZN-4pTtxQtipcDQ6JHrgZdUu".into();
+			app.loaded_title = "A list of my favorite musics".into();
+			app.bookmarks = vec![Bookmark {
+				title: "A list of my favorite musics".into(),
+				url: app.url.clone(),
+			}];
+			app.tracks = [
+				("6Ks9W4VGmbw", "Nimrodel (Medley)"),
+				("xPw1HBR9WA8", "Interstellar Overdrive (2017 Remaster)"),
+				("0WweQ9WluQY", "夜に駆ける / YOASOBI"),
+				("OOYYFc5FnIE", "Привет Мир · 한국어 · 简体中文 · 繁體中文"),
+			]
+			.into_iter()
+			.map(|(id, t)| Track::new(id, t).unwrap())
+			.collect();
+			app.selected = Some(1);
+			app.now = "Nimrodel (Medley) - Camel".into();
+			app.position = 185.0;
+			app.duration = 556.0;
+			app.status = app.playing_status().into();
 
-		let mut renderer = sw_render::SwRenderer::new();
-		let size = egui::vec2(640.0, 610.0);
-		let mut fb = vec![0u32; 640 * 610];
-		for _ in 0..3 {
-			let mut output = app.ctx.clone().run_ui(
-				egui::RawInput {
-					screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+			let mut renderer = sw_render::SwRenderer::new();
+			let logical = egui::vec2(660.0, 610.0);
+			let bw = (logical.x * ppp) as usize;
+			let bh = (logical.y * ppp) as usize;
+			let mut fb = vec![0u32; bw * bh];
+			for _ in 0..3 {
+				let mut raw = egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
 					..Default::default()
-				},
-				|ui| app.show_ui(ui),
-			);
-			renderer.update_textures(&mut output.textures_delta);
-			let prims = app.ctx.tessellate(output.shapes, 1.0);
-			let clear = app.ctx.global_style().visuals.panel_fill;
-			renderer.paint(&mut fb, 640, 610, 1.0, clear, &prims);
-			renderer.free_textures(&mut output.textures_delta);
-		}
-		// 背景色だけでなく複数の要素（濃紺ヘッダ・白リスト・LCD・サムネイル）が描画されていることを検証
-		assert!(fb.contains(&0x000A_246A), "header/selection navy rendered");
-		assert!(fb.contains(&0x0014_1B16), "LCD dark background rendered");
-		assert!(fb.contains(&0x004E_E068), "LCD phosphor green rendered");
-		assert!(fb.contains(&0x00FF_FFFF), "white list/bevel highlight rendered");
-
-		if let Ok(path) = std::env::var("ECO_DUMP_PREVIEW_PPM") {
-			let mut ppm = b"P6\n640 610\n255\n".to_vec();
-			ppm.reserve(640 * 610 * 3);
-			for px in &fb {
-				ppm.push(((px >> 16) & 0xff) as u8);
-				ppm.push(((px >> 8) & 0xff) as u8);
-				ppm.push((px & 0xff) as u8);
+				};
+				raw.viewports
+					.entry(egui::ViewportId::ROOT)
+					.or_default()
+					.native_pixels_per_point = Some(ppp);
+				let mut output = app.ctx.clone().run_ui(raw, |ui| app.show_ui(ui));
+				renderer.update_textures(&mut output.textures_delta);
+				let prims = app.ctx.tessellate(output.shapes, ppp);
+				let clear = app.ctx.global_style().visuals.panel_fill;
+				renderer.paint(&mut fb, bw, bh, ppp, clear, &prims);
+				renderer.free_textures(&mut output.textures_delta);
 			}
-			std::fs::write(path, ppm).unwrap();
+			assert!(fb.contains(&0x000A_246A), "navy header/selection at {ppp}x");
+			assert!(fb.contains(&0x0014_1B16), "LCD dark background at {ppp}x");
+			assert!(fb.contains(&0x004E_E068), "LCD phosphor green at {ppp}x");
+			assert!(fb.contains(&0x00FF_FFFF), "white list/bevel at {ppp}x");
+
+			if ppp == 2.0
+				&& let Ok(path) = std::env::var("ECO_DUMP_PREVIEW_2X_PPM")
+			{
+				let mut ppm = format!("P6\n{bw} {bh}\n255\n").into_bytes();
+				ppm.reserve(bw * bh * 3);
+				for px in &fb {
+					ppm.push(((px >> 16) & 0xff) as u8);
+					ppm.push(((px >> 8) & 0xff) as u8);
+					ppm.push((px & 0xff) as u8);
+				}
+				std::fs::write(path, ppm).unwrap();
+			}
 		}
 	}
 

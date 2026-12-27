@@ -2,30 +2,31 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='YouTube Musicの公開・限定公開再生リストを聴く、超省メモリ・サムネイル対応レガシーGUIプレーヤー'
+pkgdesc='YouTube / Spotify / Apple Music / SoundCloud / Bandcamp・ローカル音声対応の超省メモリ・多言語レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')
 url='https://github.com/TarouZirou/eco-music'
 license=('GPL-3.0-or-later')
 depends=(
   'yt-dlp'
-  'curl'             # 音声チャンク取得・再生中サムネイル取得用
+  'curl'             # 音声チャンク取得・公開メタデータ・再生中サムネイル取得用
   'opus'             # インプロセスOpusデコード用（libopus.so.0）
   'libpulse'         # PipeWire-Pulse / PulseAudio 標準出力先への自動ルーティング（libpulse-simple.so.0）
   'alsa-lib'         # PulseAudio 非稼働環境向け ALSA フォールバック（libasound.so.2）
-  'noto-fonts-cjk'   # 日本語UI表示用フォント（mmap読み込み）
+  'ffmpeg'           # ローカル音声（MP3/FLAC/OGG/WAV/M4A等）および非Opus形式再生用
+  'noto-fonts-cjk'   # 日本語・中国語（簡体/繁体）・韓国語UI表示用フォント（mmap読み込み）
   'hicolor-icon-theme'
 )
 makedepends=('cargo')
 optdepends=(
   'deno: yt-dlpのEJSによる署名解決が必要な場合'
-  'ffmpeg: WebM/Opus以外の稀な音声形式（M4A等）のフォールバック再生用'
+  'zenity: ローカルファイル選択ダイアログ用（ドラッグ＆ドロップ・パス直入力は不要）'
   'mpv: libopus未使用環境でのフォールバック再生用'
 )
 options=('!debug')  # Cargo.tomlのstrip=trueによりバイナリはstrip済み
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('e127b5e75b006523d7335a2c6586a5b9d9c542791198c2b1d1f197a2e070e334')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"

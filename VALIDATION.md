@@ -1,4 +1,23 @@
-# 検証記録 — Eco Music 0.3.1
+# 検証記録 — Eco Music 0.4.0
+
+## 0.4.0 大型機能追加と実機検証記録
+
+- **ネイティブ HiDPI 鮮明描画（`src/ui/display.rs`, `src/main.rs`）**:
+  - `winit` の `wp_viewport` / `buffer_scale` に合わせて `window.inner_size()` の物理ピクセル 1:1 で直接描画するよう移行し、1.5x / 2x 拡大時もドット絵のように粗くならない鮮明な HiDPI 描画を実現（2x 1320×1220 実出力画像を目視検証済み）。
+- **マルチサイト・ローカルファイル/フォルダ・単曲リンク即時自動再生（`src/urls.rs`, `src/extract.rs`, `src/audio/resolver.rs`, `src/thumbnail.rs`）**:
+  - YouTube / YouTube Music（再生リスト＆単曲）、Spotify（`__NEXT_DATA__` 公開埋込解析による曲・アルバム・プレイリスト）、Apple Music（JSON-LD 公開ページ解析）、SoundCloud / Bandcamp ほか `yt-dlp` 対応 HTTPS サイト全般、およびローカル音声ファイル・フォルダ（ドラッグ＆ドロップ・`zenity`/`kdialog` 選択・フォルダ内 `cover.jpg` 等サムネイル表示）に対応。
+  - URL / パスを貼り付けただけ（またはドラッグ＆ドロップ）で即座に読み込み＆自動再生する UX を実装。
+- **次曲 0 秒プリロード＆3 段階リピート＆リアルタイム音量制御（`src/audio/{mod,stream}.rs`, `src/settings.rs`）**:
+  - 次曲の URL 解決だけでなく**先頭 512 KiB（約 30〜60 秒分の音声データ）までバックグラウンドでプリロード**し、さらに連続再生中は `AudioSink` を再利用することで曲切替時の読み込み待ちを 0 秒化。
+  - リピートを `No Repeat` → `Repeat`（全曲）→ `1曲リピート` → `No Repeat` の 3 段階へ拡張。
+  - 20ms フレーム単位で即時反映されるリアルタイム音量スライダー＋ミュートトグルを追加し、設定（言語・音量・シャッフル・リピート）を `~/.config/eco-music/settings.json` へ原子的保存。
+- **記号ボタン UI ＆ 9 言語対応（`src/ui/theme.rs`, `src/ui/mod.rs`, `src/i18n.rs`）**:
+  - 「再生 (`▶`)」「前へ (`|◀`)」「再生/一時停止 (`▶❚❚` / `❚❚`、再生とは別記号)」「次へ (`▶|`)」「停止 (`■`)」「シャッフル（交差矢印）」「リピート（循環矢印 / `1` バッジ付き1曲リピート）」「音量スピーカー」をフォント欠落ゼロのベクタ／ピクセル描画で実装。
+  - 日本語・英語・中国語（簡体字・繁体字）・韓国語・スペイン語・ロシア語・ドイツ語・フランス語の 9 言語に完全対応（環境変数から自動判定＋UI から即時切替）。
+- **実機ライブ検証（Arch Linux / `niri` 4K 1.5x HiDPI Wayland + PipeWire-Pulse）**:
+  - プロセス PID 厳密一致（`pactl list sink-inputs` `application.process.id`）で **ローカル WAV（1秒・RSS 27.5 MiB / PSS 15.0 MiB / CPU 2.8%）**・**YouTube 単曲リンク自動再生（5秒・RSS 25.5 MiB / PSS 14.6 MiB / CPU 1.4%）**・**Spotify 単曲リンク自動再生（7秒・RSS 25.5 MiB / PSS 14.6 MiB / CPU 1.2%）** の全件通過を確認。
+  - `cargo clippy --all-targets --locked --offline -- -D warnings`: 通過（警告 0）。
+  - `cargo test --release --locked --offline`: **52 件通過**。
 
 ## 0.3.1 不具合修正と実機検証記録
 

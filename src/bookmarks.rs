@@ -65,7 +65,7 @@ pub fn read(path: &Path) -> Vec<Bookmark> {
 		.take(MAX_BOOKMARKS)
 		.filter_map(|row| {
 			let title = row.get("title")?.as_str()?;
-			let url = urls::playlist_url(row.get("url")?.as_str()?).ok()?;
+			let url = urls::normalize_bookmark_url(row.get("url")?.as_str()?).ok()?;
 			Some(Bookmark {
 				title: title.chars().take(MAX_TITLE_CHARS).collect(),
 				url,

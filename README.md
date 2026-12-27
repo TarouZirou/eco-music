@@ -1,27 +1,21 @@
-# Eco Music 0.3.1
+# Eco Music 0.4.0
 
-YouTube Musicの公開・限定公開再生リストを登録して聴く、Linux / Android用の超省メモリプレーヤーです。
-ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中の動画サムネイルのみを1枚ずつ軽量表示します。
-LinuxアプリはRust（egui + ピクセルパーフェクトなレガシーLinux調GUI + Pure-Rust CPUソフトウェア描画 + インプロセス WebM/Opus 再生エンジン）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等のGPUドライバや常駐 `mpv` プロセスを一切使わずに再生できます（定常再生時 **RSS 23.2 MiB / PSS 14.9 MiB / 平均CPU 2.4%**）。
-Googleの公式クライアントではありません。
+YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp などの音楽共有サイト（単曲リンク・アルバム・再生リスト）およびローカル音声ファイル・フォルダに対応した、Linux / Android 用の超省メモリ音楽プレーヤーです。
+ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中のアートワーク・サムネイルのみを 1 枚ずつ軽量表示します。
+Linux アプリは Rust（egui + ネイティブ HiDPI 対応のレガシー Linux 調 GUI + Pure-Rust CPU ソフトウェア描画 + インプロセス WebM/Opus 再生エンジン + 次曲 0 秒先読み）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等の GPU ドライバや常駐 `mpv` プロセスを一切使わずに再生できます。
+Google や各配信サービスの公式クライアントではありません。
 
 ## 機能と範囲
 
 | 項目 | Linux | Android |
 |---|---|---|
-| 実装 | Rust（egui + CPUソフトウェア描画 + インプロセス WebM/Opus） | Java / Android標準View |
-| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + PipeWire-Pulse/ALSA（非Opus時は `ffmpeg`/`mpv` フォールバック） | Media3 ExoPlayer（映像・字幕トラック無効） |
-| YouTube抽出 | 単発 `yt-dlp`（`--lazy-playlist` ストリーミング取得・削除/非公開動画自動除外・次曲URL先行解決） | NewPipeExtractor（削除/非公開動画自動除外） |
-| サムネイル表示 | 再生中の1曲のみ（`curl` + `zune-jpeg`、最大160×90・約57KiB、停止時に即解放） | 再生中の1曲のみ（OkHttp共有 + `RGB_565`・約115KiB、停止・非表示時に解放） |
-| 再生リスト | URL取得・登録・選択・削除、最大200件、起動引数（`--play <URL>`）対応 | 同左、共有メニューからURL受付 |
-| 曲数 | 無制限（リスト全件をストリーミング取得） | 無制限（全ページを取得） |
-| シャッフル | 開始時にインデックス順列で非破壊シャッフル | 同左 |
-| 全曲リピート | 任意 | 任意 |
-| バックグラウンド | ウィンドウ最小化中も再生（最小化中はフレームバッファ解放） | MediaSessionService / メディア通知 |
-| 外部操作 | アプリ内ボタン | 通知・対応イヤホンのメディアボタン |
-| 音声の先読み | HTTP/1.1 Range チャンク（512KiB単位・上限1.5MiB、約90〜170秒） | 最大90秒・サンプルバッファ目標4MiB、後方0秒 |
-| 通信エラー | チャンク取得の指数バックオフ再試行、再生不可の曲は次へ | Media3内部リトライ＋URL再抽出を2/4/8秒後、以後停止 |
-| 次の曲 | 再生開始と同時に次曲URLをバックグラウンド先行解決 | 次曲の音声URL先行解決、Media3の連続キュー |
+| 実装 | Rust（egui + `wp_viewporter` ネイティブ HiDPI CPU 描画 + インプロセス WebM/Opus） | Java / Android標準View |
+| 対応音源 | YouTube / YouTube Music / Spotify / Apple Music / SoundCloud / Bandcamp ほか `yt-dlp` 対応サイト全般（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（ドラッグ＆ドロップ対応） | YouTube / YouTube Music 再生リスト |
+| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + PipeWire-Pulse/ALSA（ローカル・非Opus時は単発 `ffmpeg`） | Media3 ExoPlayer（映像・字幕トラック無効） |
+| 即時再生＆次曲先読み | 音楽リンク貼り付け・ドロップで自動再生。次曲の URL 解決＋先頭 512 KiB（30〜60秒分）をバックグラウンドでプリロードし、次曲切替の読み込み待ちを 0 秒化 | 次曲の音声URL先行解決、Media3の連続キュー |
+| UI・操作 | 記号トランスポート（`▶` / `|◀` / `▶❚❚`・`❚❚` / `▶|` / `■`）、シャッフル記号、3段階リピート記号（No Repeat → Repeat → 1曲リピート）、音量スライダー＆ミュート | アプリ内ボタン・通知・メディアボタン |
+| 多言語対応 | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） | 日本語 |
+| サムネイル表示 | 再生中の1曲のみ（最大160×90・約57KiB、ローカルフォルダの `cover.jpg` 等にも対応） | 再生中の1曲のみ（`RGB_565`・約115KiB） |
 
 「重複なし」は各リストエントリーを一巡につき一度再生する意味です。
 元リストに同じ曲が複数登録されている場合、その重複は保持します。
@@ -37,8 +31,7 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 依存パッケージを導入します。
 
 ```sh
-sudo pacman -Syu --needed yt-dlp curl opus libpulse alsa-lib noto-fonts-cjk
-# 非Opusフォールバック用（任意）: ffmpeg mpv
+sudo pacman -Syu --needed yt-dlp curl opus libpulse alsa-lib ffmpeg noto-fonts-cjk
 ```
 
 ソースから実行する場合（Rust 1.85以上）:
@@ -58,7 +51,7 @@ cargo build --release
 makepkg -si
 ```
 
-既に `eco-music-0.3.1-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.3.1-1-x86_64.pkg.tar.zst` でも導入できます。
+既に `eco-music-0.4.0-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.4.0-1-x86_64.pkg.tar.zst` でも導入できます。
 アプリケーションメニューの「Eco Music」から起動できます。バイナリは`/usr/bin/eco-music`、
 デスクトップエントリは`/usr/share/applications/dev.sapi.eco-music.desktop`に配置されます。
 

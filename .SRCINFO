@@ -1,6 +1,6 @@
 pkgbase = eco-music
-	pkgdesc = YouTube Musicの公開・限定公開再生リストを聴く、超省メモリ・サムネイル対応レガシーGUIプレーヤー
-	pkgver = 0.3.1
+	pkgdesc = YouTube / Spotify / Apple Music / SoundCloud / Bandcamp・ローカル音声対応の超省メモリ・多言語レガシーGUIプレーヤー
+	pkgver = 0.4.0
 	pkgrel = 1
 	url = https://github.com/TarouZirou/eco-music
 	arch = x86_64
@@ -12,13 +12,14 @@ pkgbase = eco-music
 	depends = opus
 	depends = libpulse
 	depends = alsa-lib
+	depends = ffmpeg
 	depends = noto-fonts-cjk
 	depends = hicolor-icon-theme
 	optdepends = deno: yt-dlpのEJSによる署名解決が必要な場合
-	optdepends = ffmpeg: WebM/Opus以外の稀な音声形式（M4A等）のフォールバック再生用
+	optdepends = zenity: ローカルファイル選択ダイアログ用（ドラッグ＆ドロップ・パス直入力は不要）
 	optdepends = mpv: libopus未使用環境でのフォールバック再生用
 	options = !debug
-	source = eco-music-0.3.1.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v0.3.1.tar.gz
-	sha256sums = e127b5e75b006523d7335a2c6586a5b9d9c542791198c2b1d1f197a2e070e334
+	source = eco-music-0.4.0.tar.gz::https://github.com/TarouZirou/eco-music/archive/refs/tags/v0.4.0.tar.gz
+	sha256sums = SKIP
 
 pkgname = eco-music

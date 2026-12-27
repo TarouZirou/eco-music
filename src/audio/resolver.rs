@@ -1,10 +1,12 @@
-//! 単一動画の音声ストリームURL・メタデータを `yt-dlp` で解決する（単発プロセス・常駐なし）。
+//! 単一トラックの音声ストリームURL・メタデータを解決する（YouTube / SoundCloud / Bandcamp / 検索クエリ / ローカル）。
 
+use crate::extract::{Track, TrackSource};
 use crate::urls;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,9 +24,11 @@ pub enum IpFamily {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedTrack {
-	pub id: [u8; 11],
+	pub key: String,
 	pub title: String,
 	pub stream_url: String,
+	pub local_path: Option<PathBuf>,
+	pub thumbnail_url: Option<String>,
 	pub user_agent: Option<String>,
 	pub ip_family: IpFamily,
 	pub is_webm_opus: bool,
@@ -41,19 +45,108 @@ struct YtdlpTrackJson {
 	duration: Option<f64>,
 	filesize: Option<u64>,
 	filesize_approx: Option<u64>,
+	thumbnail: Option<String>,
 	http_headers: Option<HashMap<String, String>>,
 }
 
-/// 動画IDから音声ストリームURL（WebM/Opus優先）を解決する。
-pub fn resolve_track(id: [u8; 11], cancel: &AtomicBool) -> Result<ResolvedTrack, &'static str> {
-	let id_str = std::str::from_utf8(&id).map_err(|_| "不正な動画IDです")?;
-	if !urls::is_track_id(id_str) {
-		return Err("不正な動画IDです");
-	}
+/// 任意の `Track`（YouTube / SoundCloud / Bandcamp / Spotify・Apple検索 / ローカル）を解決する。
+pub fn resolve_track_source(
+	track: &Track,
+	cancel: &AtomicBool,
+) -> Result<ResolvedTrack, &'static str> {
 	if cancel.load(Ordering::Relaxed) {
 		return Err("キャンセルされました");
 	}
-	let watch_url = format!("https://www.youtube.com/watch?v={id_str}");
+	match &track.source {
+		TrackSource::LocalFile(path) => {
+			if !path.is_file() {
+				return Err("ローカルファイルが見つかりません");
+			}
+			Ok(ResolvedTrack {
+				key: track.key(),
+				title: track.title.as_ref().to_owned(),
+				stream_url: String::new(),
+				local_path: Some(path.to_path_buf()),
+				thumbnail_url: track.thumbnail_url(),
+				user_agent: None,
+				ip_family: IpFamily::Any,
+				is_webm_opus: false,
+				duration_secs: probe_local_duration(path),
+				content_length: None,
+			})
+		}
+		TrackSource::YouTube(id) => {
+			let id_str = std::str::from_utf8(id).map_err(|_| "不正な動画IDです")?;
+			if !urls::is_track_id(id_str) {
+				return Err("不正な動画IDです");
+			}
+			let target = format!("https://www.youtube.com/watch?v={id_str}");
+			resolve_via_ytdlp(
+				track.key(),
+				&target,
+				track.title.as_ref(),
+				track.thumbnail_url(),
+				cancel,
+			)
+		}
+		TrackSource::RemoteUrl(url) => {
+			if !urls::is_safe_https_url(url) {
+				return Err("安全な音声URLではありません");
+			}
+			resolve_via_ytdlp(
+				track.key(),
+				url,
+				track.title.as_ref(),
+				track.thumbnail_url(),
+				cancel,
+			)
+		}
+		TrackSource::SearchQuery(query) => {
+			let target = format!("ytsearch1:{query}");
+			resolve_via_ytdlp(
+				track.key(),
+				&target,
+				track.title.as_ref(),
+				track.thumbnail_url(),
+				cancel,
+			)
+		}
+	}
+}
+
+/// ローカル音声ファイルの再生時間を `ffprobe` があれば軽量に取得する（失敗時は `None`）。
+fn probe_local_duration(path: &std::path::Path) -> Option<f64> {
+	let out = Command::new("ffprobe")
+		.args([
+			"-v",
+			"error",
+			"-show_entries",
+			"format=duration",
+			"-of",
+			"default=noprint_wrappers=1:nokey=1",
+		])
+		.arg(path)
+		.stdin(Stdio::null())
+		.stderr(Stdio::null())
+		.output()
+		.ok()?;
+	if !out.status.success() {
+		return None;
+	}
+	let s = std::str::from_utf8(&out.stdout).ok()?.trim();
+	s.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0)
+}
+
+fn resolve_via_ytdlp(
+	key: String,
+	target: &str,
+	fallback_title: &str,
+	fallback_thumb: Option<String>,
+	cancel: &AtomicBool,
+) -> Result<ResolvedTrack, &'static str> {
+	if cancel.load(Ordering::Relaxed) {
+		return Err("キャンセルされました");
+	}
 	let mut cmd = Command::new("yt-dlp");
 	cmd
 		.args([
@@ -68,7 +161,7 @@ pub fn resolve_track(id: [u8; 11], cancel: &AtomicBool) -> Result<ResolvedTrack,
 			"--retries",
 			"2",
 			"--",
-			&watch_url,
+			target,
 		])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -121,11 +214,11 @@ pub fn resolve_track(id: [u8; 11], cancel: &AtomicBool) -> Result<ResolvedTrack,
 
 	let raw = reader.join().unwrap_or_default();
 	if !status.success() || raw.is_empty() {
-		return Err("この曲を再生できません。次の曲へ進みます。yt-dlpの更新も確認してください。");
+		return Err("この曲を再生できません。次の曲へ進みます。");
 	}
 	let first_line = raw.split(|&b| b == b'\n').next().unwrap_or(&raw);
 	let parsed: YtdlpTrackJson = serde_json::from_slice(first_line)
-		.map_err(|_| "音声メタデータの解析に失敗しました。yt-dlpの更新を確認してください。")?;
+		.map_err(|_| "音声メタデータの解析に失敗しました。")?;
 	let stream_url = parsed
 		.url
 		.filter(|u| u.starts_with("https://"))
@@ -143,10 +236,26 @@ pub fn resolve_track(id: [u8; 11], cancel: &AtomicBool) -> Result<ResolvedTrack,
 		.filesize
 		.or_else(|| parse_clen_from_url(&stream_url))
 		.or(parsed.filesize_approx);
+	let thumbnail_url = fallback_thumb.or_else(|| {
+		parsed
+			.thumbnail
+			.filter(|u| urls::is_safe_https_url(u))
+	});
+	// 検索解決時は元の Spotify / Apple Music タイトルを優先しつつ、空なら yt-dlp タイトルを採用
+	let title = if !fallback_title.is_empty() && !urls::is_track_id(fallback_title) {
+		fallback_title.to_owned()
+	} else {
+		parsed
+			.title
+			.filter(|t| !t.is_empty())
+			.unwrap_or_else(|| fallback_title.to_owned())
+	};
 	Ok(ResolvedTrack {
-		id,
-		title: parsed.title.unwrap_or_else(|| id_str.to_owned()),
+		key,
+		title,
 		stream_url,
+		local_path: None,
+		thumbnail_url,
 		user_agent,
 		ip_family,
 		is_webm_opus,

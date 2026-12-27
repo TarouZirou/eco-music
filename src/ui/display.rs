@@ -1,13 +1,11 @@
-//! 超省メモリ・CPUフレームバッファ表示抽象（Wayland 遅延ダブルバッファ `wl_shm` / X11 `softbuffer`）。
+//! 超省メモリ・HiDPI ネイティブ CPU フレームバッファ表示抽象（Wayland 遅延ダブルバッファ `wl_shm` / X11 `softbuffer`）。
 //!
-//! `softbuffer` の Wayland 実装は 2のべき乗切り上げ＋常時ダブルバッファ＋物理HiDPI解像度により
-//! 4K環境で 30 MiB 超の `/memfd` を消費する。
-//! 本モジュールでは Wayland 上で:
-//! 1. 論理 1x 解像度 (`set_buffer_scale(1)`)・正確バイト長で memfd を確保し、
-//! 2. `wl_buffer.release` 未受信のバッファを決して上書きせず（必要時のみ 2 枚目を遅延確保）、
-//!    マウス移動等の高頻度描画でもチラつき・ティアリングを完全に防止する。
-//! 3. 描画が落ち着いた待機時（300ms 無操作後）に余剰 2 枚目バッファを破棄して 1 枚運用へ戻し、
-//!    最小化・非表示時は全バッファを即時解放する。
+//! - `winit` が管理する `wp_viewport` / `buffer_scale` に合わせて `window.inner_size()` の
+//!   物理ピクセル等倍（1x / 1.5x / 2x 等）で描画し、ウィンドウ拡大時もドットが粗くならない鮮明な HiDPI 表示を実現する。
+//! - `wl_buffer.release` 未受信のバッファを決して上書きせず（必要時のみ 2 枚目を遅延確保）、
+//!   マウス移動等の高頻度描画でもチラつき・ティアリングを完全に防止する。
+//! - 描画が落ち着いた待機時（300ms 無操作後）に余剰 2 枚目バッファを破棄して 1 枚運用へ戻し、
+//!   最小化・非表示時は全バッファを即時解放する。
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::fs::File;
@@ -20,6 +18,14 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use winit::window::Window;
+
+/// 描画ターゲット寸法（物理バッファ寸法と描画スケール）。
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTarget {
+	pub buf_w: usize,
+	pub buf_h: usize,
+	pub paint_ppp: f32,
+}
 
 pub enum DisplaySurface {
 	Wayland(Box<WaylandDisplay>),
@@ -34,37 +40,31 @@ impl DisplaySurface {
 		X11Display::new(window).map(Self::X11)
 	}
 
-	/// 描画対象のピクセル寸法 `(width, height)` と描画用 `pixels_per_point` を返す。
-	/// Wayland では論理 1x で描画して HiDPI メモリ膨張を防ぐ。
-	pub fn target_size_and_ppp(&self, window: &Window, ctx_zoom: f32) -> Option<(usize, usize, f32)> {
+	/// ネイティブ物理解像度での描画ターゲット寸法と `pixels_per_point` を返す。
+	/// 1.5x / 2x 拡大環境でもピクセルを粗く拡大せず、ネイティブ HiDPI で鮮明に描画する。
+	pub fn frame_target(&self, window: &Window, ctx_zoom: f32) -> Option<FrameTarget> {
 		let phys = window.inner_size();
 		if phys.width == 0 || phys.height == 0 {
 			return None;
 		}
-		match self {
-			DisplaySurface::Wayland(_) => {
-				let scale = window.scale_factor().max(1.0);
-				let lw = ((phys.width as f64 / scale).round() as usize).max(1);
-				let lh = ((phys.height as f64 / scale).round() as usize).max(1);
-				Some((lw, lh, ctx_zoom))
-			}
-			DisplaySurface::X11(_) => {
-				let ppp = window.scale_factor() as f32 * ctx_zoom;
-				Some((phys.width as usize, phys.height as usize, ppp))
-			}
-		}
+		let scale = window.scale_factor().max(1.0) as f32;
+		Some(FrameTarget {
+			buf_w: phys.width as usize,
+			buf_h: phys.height as usize,
+			paint_ppp: scale * ctx_zoom,
+		})
 	}
 
 	/// `draw` クロージャに `&mut [u32]` (`0x00RRGGBB`) を渡して描画し、画面へ転送する。
 	/// 戻り値: 画面へ提出できた場合は `true`、コンポジタが全バッファを占有中で再試行が必要な場合は `false`。
-	pub fn present_with<F>(&mut self, width: usize, height: usize, draw: F) -> bool
+	pub fn present_with<F>(&mut self, target: FrameTarget, draw: F) -> bool
 	where
 		F: FnOnce(&mut [u32]),
 	{
 		match self {
-			DisplaySurface::Wayland(wl) => wl.present_with(width, height, draw),
+			DisplaySurface::Wayland(wl) => wl.present_with(target, draw),
 			DisplaySurface::X11(x11) => {
-				x11.present_with(width, height, draw);
+				x11.present_with(target.buf_w, target.buf_h, draw);
 				true
 			}
 		}
@@ -271,7 +271,6 @@ impl WaylandDisplay {
 		}
 		.ok()?;
 		let surface = wl_surface::WlSurface::from_id(&conn, surface_id).ok()?;
-		surface.set_buffer_scale(1);
 		Some(Self {
 			conn: Some(conn),
 			event_queue,
@@ -314,11 +313,11 @@ impl WaylandDisplay {
 			.find(|&i| self.buffers[i].as_ref().is_some_and(ExactShmBuffer::is_released))
 	}
 
-	fn present_with<F>(&mut self, width: usize, height: usize, draw: F) -> bool
+	fn present_with<F>(&mut self, target: FrameTarget, draw: F) -> bool
 	where
 		F: FnOnce(&mut [u32]),
 	{
-		let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+		let (Ok(w), Ok(h)) = (i32::try_from(target.buf_w), i32::try_from(target.buf_h)) else {
 			return true;
 		};
 		if w <= 0 || h <= 0 {
@@ -365,7 +364,6 @@ impl WaylandDisplay {
 
 		draw(buf.slice_mut());
 		buf.released.store(false, Ordering::SeqCst);
-		surface.set_buffer_scale(1);
 		surface.attach(Some(&buf.buffer), 0, 0);
 		if surface.version() < 4 {
 			surface.damage(0, 0, i32::MAX, i32::MAX);

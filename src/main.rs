@@ -1,7 +1,7 @@
 //! Eco Music / Linux エントリポイント。
 //!
-//! `winit` イベントループと `ui::display`（遅延ダブルバッファ Wayland `wl_shm` / X11 `softbuffer`）、
-//! `ui::sw_render`（Pure-Rust CPU ラスタライザ）、`ui::fonts`（`mmap`＋待機時 `MADV_DONTNEED`）
+//! `winit` イベントループと `ui::display`（Wayland `wp_viewporter` HiDPI 遅延ダブルバッファ `wl_shm`
+//! / X11 `softbuffer`）、`ui::sw_render`（Pure-Rust CPU ラスタライザ）、`ui::fonts`（`mmap`＋解放）
 //! を疎結合に統合する。
 
 mod ui;
@@ -60,6 +60,7 @@ struct Runner {
 	egui_state: Option<egui_winit::State>,
 	renderer: SwRenderer,
 	app: Option<EcoMusic>,
+	last_title: String,
 	occluded: bool,
 	needs_repaint: bool,
 	redraw_requested: bool,
@@ -81,6 +82,7 @@ impl Runner {
 			egui_state: None,
 			renderer: SwRenderer::new(),
 			app: None,
+			last_title: String::new(),
 			occluded: false,
 			needs_repaint: true,
 			redraw_requested: false,
@@ -110,21 +112,18 @@ impl Runner {
 		self.needs_repaint = false;
 		self.repaint_at = None;
 
-		let Some((buf_w, buf_h, paint_ppp)) =
-			display.target_size_and_ppp(window, app.ctx.zoom_factor())
-		else {
+		// 言語切替時にウィンドウタイトルも同期する
+		let title = app.window_title();
+		if self.last_title != title {
+			window.set_title(title);
+			self.last_title = title.to_owned();
+		}
+
+		let Some(target) = display.frame_target(window, app.ctx.zoom_factor()) else {
 			return;
 		};
 
-		let mut raw_input = egui_state.take_egui_input(window);
-		if matches!(display, DisplaySurface::Wayland(_)) {
-			// Wayland論理1xバッファに合わせて1:1グリフ描画と省メモリ化を両立する
-			raw_input
-				.viewports
-				.entry(egui::ViewportId::ROOT)
-				.or_default()
-				.native_pixels_per_point = Some(1.0);
-		}
+		let raw_input = egui_state.take_egui_input(window);
 		let mut full_output = app.ctx.clone().run_ui(raw_input, |ui| {
 			app.show_ui(ui);
 		});
@@ -142,18 +141,30 @@ impl Runner {
 			self.fonts.release_pages();
 		}
 
-		let primitives = app.ctx.tessellate(full_output.shapes, paint_ppp);
+		let primitives = app.ctx.tessellate(full_output.shapes, target.paint_ppp);
 		let clear = app.ctx.global_style().visuals.panel_fill;
-		let frame_hash = hash_frame(buf_w, buf_h, paint_ppp, clear, &primitives);
+		let frame_hash = hash_frame(
+			target.buf_w,
+			target.buf_h,
+			target.paint_ppp,
+			clear,
+			&primitives,
+		);
 		let now = Instant::now();
 
 		let presented = if !textures_changed && self.last_frame_hash == Some(frame_hash) {
 			// マウス移動等で画面内容が1ピクセルも変化していないフレームはラスタライズ・Wayland提出を丸ごと省略する
 			true
 		} else {
-			let ok = display.present_with(buf_w, buf_h, |buffer| {
-				self.renderer
-					.paint(buffer, buf_w, buf_h, paint_ppp, clear, &primitives);
+			let ok = display.present_with(target, |buffer| {
+				self.renderer.paint(
+					buffer,
+					target.buf_w,
+					target.buf_h,
+					target.paint_ppp,
+					clear,
+					&primitives,
+				);
 			});
 			if ok {
 				self.last_frame_hash = Some(frame_hash);
@@ -218,9 +229,9 @@ impl ApplicationHandler<UserEvent> for Runner {
 			return;
 		}
 		let attrs = WindowAttributes::default()
-			.with_title("Eco Music · 音声プレーヤー")
-			.with_inner_size(LogicalSize::new(640.0_f64, 610.0_f64))
-			.with_min_inner_size(LogicalSize::new(440.0_f64, 470.0_f64));
+			.with_title("Eco Music")
+			.with_inner_size(LogicalSize::new(660.0_f64, 610.0_f64))
+			.with_min_inner_size(LogicalSize::new(460.0_f64, 470.0_f64));
 		let Ok(window) = event_loop.create_window(attrs) else {
 			event_loop.exit();
 			return;
@@ -235,18 +246,15 @@ impl ApplicationHandler<UserEvent> for Runner {
 		self.fonts = FontStore::install(&egui_ctx);
 		ui::theme::apply_legacy_style(&egui_ctx);
 
-		// フォントアトラス初期幅を最小(1024px)へ制限し、Wayland時は論理1xのscaleを渡す
-		let native_ppp = match &display {
-			DisplaySurface::Wayland(_) => Some(1.0),
-			DisplaySurface::X11(_) => Some(window.scale_factor() as f32),
-		};
+		// ネイティブ HiDPI スケールで鮮明描画（最大テクスチャ幅 2048px で多言語・2x グリフに対応）
+		let native_ppp = Some(window.scale_factor() as f32);
 		let egui_state = egui_winit::State::new(
 			egui_ctx.clone(),
 			egui::ViewportId::ROOT,
 			event_loop,
 			native_ppp,
 			window.theme(),
-			Some(1024),
+			Some(2048),
 		);
 
 		let proxy = self.proxy.clone();
@@ -261,6 +269,10 @@ impl ApplicationHandler<UserEvent> for Runner {
 		});
 
 		let mut app = EcoMusic::new(egui_ctx, wake);
+		let initial_title = app.window_title().to_owned();
+		window.set_title(&initial_title);
+		self.last_title = initial_title;
+
 		if let Some(url) = self.initial_url.take() {
 			app.open_initial_url(url, self.autoplay);
 		}
@@ -333,6 +345,12 @@ impl ApplicationHandler<UserEvent> for Runner {
 					self.needs_repaint = true;
 				}
 			}
+			WindowEvent::DroppedFile(path) => {
+				if let Some(app) = self.app.as_mut() {
+					app.open_dropped_path(path);
+					self.needs_repaint = true;
+				}
+			}
 			WindowEvent::RedrawRequested => {
 				self.paint_frame(event_loop);
 			}
@@ -341,10 +359,20 @@ impl ApplicationHandler<UserEvent> for Runner {
 					(self.window.as_ref(), self.egui_state.as_mut())
 				{
 					let resp = egui_state.on_window_event(window, &other);
-					if matches!(other, WindowEvent::Resized(_)) {
+					if matches!(
+						other,
+						WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+					) {
 						self.last_frame_hash = None;
 					}
-					if resp.repaint || matches!(other, WindowEvent::Resized(_) | WindowEvent::Focused(_)) {
+					if resp.repaint
+						|| matches!(
+							other,
+							WindowEvent::Resized(_)
+								| WindowEvent::ScaleFactorChanged { .. }
+								| WindowEvent::Focused(_)
+						)
+					{
 						self.needs_repaint = true;
 					}
 				}
