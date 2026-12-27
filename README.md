@@ -5,6 +5,8 @@ YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp など�
 Linux アプリは Rust（egui + ネイティブ HiDPI 対応のレガシー Linux 調 GUI + Pure-Rust CPU ソフトウェア描画 + インプロセス WebM/Opus 再生エンジン + 次曲 0 秒先読み）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等の GPU ドライバや常駐 `mpv` プロセスを一切使わずに再生できます。
 Google や各配信サービスの公式クライアントではありません。
 
+iPadOS 17 以降では、YouTube の埋め込みプレーヤーと端末内の音声ファイルを利用できます。対応範囲は [iPad 版の使い方とビルド手順](ios/README.md) を参照してください。
+
 ## 機能と範囲
 
 | 項目 | Linux | Android |
