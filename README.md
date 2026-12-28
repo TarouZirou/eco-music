@@ -1,17 +1,17 @@
 # Eco Music 0.5.0
 
-YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp などの音楽共有サイト（単曲リンク・アルバム・再生リスト）およびローカル音声ファイル・フォルダに対応した、Linux / Android 用の超省メモリ音楽プレーヤーです。
+YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp などの音楽共有サイト（単曲リンク・アルバム・再生リスト）およびローカル音声ファイル・フォルダに対応した、Linux / macOS / Windows / Android 用の超省メモリ音楽プレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中のアートワーク・サムネイルのみを 1 枚ずつ軽量表示します。
-Linux アプリは Rust（egui + ネイティブ HiDPI 対応のレガシー Linux 調 GUI + Pure-Rust CPU ソフトウェア描画 + インプロセス WebM/Opus 再生エンジン + 次曲 0 秒先読み）で実装されており、Vulkan / OpenGL / Mesa / LLVM 等の GPU ドライバや常駐 `mpv` プロセスを一切使わずに再生できます。
+デスクトップ版は Rust と egui で実装し、HiDPI に対応した画面を CPU で描画します。次曲の先読みと再生キューは各 OS で共通です。
 Google や各配信サービスの公式クライアントではありません。
 
 ## 機能と範囲
 
-| 項目 | Linux | Android |
+| 項目 | デスクトップ（Linux / macOS / Windows） | Android |
 |---|---|---|
-| 実装 | Rust（egui + `wp_viewporter` ネイティブ HiDPI CPU 描画 + インプロセス WebM/Opus） | Java / Android標準View |
+| 実装 | Rust（egui + Wayland の `wl_shm` または X11・macOS・Windows の `softbuffer`、ネイティブ HiDPI CPU 描画） | Java / Android標準View |
 | 対応音源 | YouTube / YouTube Music / Spotify / Apple Music / SoundCloud / Bandcamp ほか `yt-dlp` 対応サイト全般（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（ドラッグ＆ドロップ対応）＋集合論理演算式 `(A) \| (B)`, `(A) & (B)`, `(A) - (B)`, `(A) ^ (B)` | YouTube / YouTube Music / Spotify（無制限リスト対応）/ Apple Music / SoundCloud / Bandcamp（単曲・リスト・アルバム）＋ローカルファイル・フォルダ（SAF）＋集合論理演算式 `(A) \| (B)`, `(A) & (B)`, `(A) - (B)`, `(A) ^ (B)` |
-| 再生エンジン | ネイティブ WebM デマルチプレクサ + `libopus` + PipeWire-Pulse/ALSA（ローカル・非Opus時は単発 `ffmpeg`） | Media3 ExoPlayer（映像・字幕トラック無効・ローカル音声直再生対応） |
+| 再生エンジン | WebM/Opus は `libopus` で直接デコード、その他は `ffmpeg`。出力は Linux で PipeWire-Pulse/ALSA、macOS で CoreAudio、Windows で WASAPI | Media3 ExoPlayer（映像・字幕トラック無効・ローカル音声直再生対応） |
 | 即時再生＆次曲先読み | 音楽リンク貼り付け・ドロップで自動再生。次曲の URL 解決＋先頭 512 KiB（30〜60秒分）をバックグラウンドでプリロードし、次曲切替の読み込み待ちを 0 秒化 | 音楽リンク貼り付け・共有で自動再生。次曲の音声URL先行解決＋スマートYouTube候補スコアリング |
 | UI・操作 | 記号トランスポート（`▶` / `\|◀` / `▶❚❚`・`❚❚` / `▶\|` / `■`）、シャッフル記号、4段階リピート記号（No Repeat → Repeat → 1曲リピート → A-B区間リピート）、赤A/青Bマーカー付きシークバー、音量スライダー＆ミュート、PCRE2 正規表現検索、100件ずつ最下層連続スクロールロード、ドット絵アプリアイコン | 記号トランスポート・シャッフル・4段階リピート（No Repeat → Repeat → 1曲 → A-B区間）、赤A/青Bマーカー付きシークバー、音量スライダー＆ミュート、PCRE 正規表現検索、100件ずつ最下層連続スクロールロード、ドット絵アプリアイコン |
 | 多言語対応 | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） | 9言語（日本語 / English / 简体中文 / 繁體中文 / 한국어 / Español / Русский / Deutsch / Français） |
@@ -26,6 +26,44 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 ライブ配信、自動生成ラジオ、オフライン保存は対象外です。
 既存リストを勝手に公開する処理はありません。
 
+## macOS・Windowsで起動
+
+リポジトリ直下で、Rust の安定版（1.95 以上）を使ってビルドします。ローカル再生には `ffmpeg` と曲の長さを取得する `ffprobe` を用意してください。リンクから再生する場合は `yt-dlp` と `curl` も必要です。
+
+正規表現検索には PCRE2 を使います。`pkg-config` でシステムのライブラリが見つからない場合は、Cargo が `pcre2-sys` に付属する C ソースからビルドします。
+
+### macOS
+
+Xcode Command Line Tools と Rust を導入します。Homebrew を使う場合は次の手順で起動できます。
+
+```sh
+brew install ffmpeg yt-dlp opus
+cargo build --release --locked
+./target/release/eco-music
+```
+
+`curl` は OS 付属のものを利用できます。外部コマンドは PATH のほか、`/opt/homebrew/bin` と `/usr/local/bin` も検索します。設定と登録リストは `~/Library/Application Support/eco-music/` に保存します。
+
+### Windows
+
+Rust と C++ ビルドツールを用意します。MSVC 版の Rust では Visual Studio Build Tools の「C++ によるデスクトップ開発」、GNU 版では同じアーキテクチャの MinGW-w64（GNU の `dlltool.exe` と `as.exe` を含む）を使います。GNU 版のビルドで LLVM の `dlltool` を混在させると、GUI が起動時に異常終了する場合があります。
+
+`ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe`、`curl.exe` を PATH から実行できる状態にし、PowerShell で次を実行します。
+
+```powershell
+Get-Command ffmpeg.exe, ffprobe.exe, yt-dlp.exe, curl.exe
+cargo build --release --locked
+.\target\release\eco-music.exe
+```
+
+設定と登録リストは `%APPDATA%\eco-music\` に保存します。日本語などの文字が表示されない場合は、対応する言語のフォントを Windows に追加してください。
+
+### 再生方法
+
+「ローカル」からファイルを選ぶか、ファイルやフォルダをウィンドウにドロップします。起動時に `--play` と音声ファイルやフォルダの絶対パスを渡すこともできます。Windows ではドライブ文字付きパスやローカルの `file:///` URI に対応し、UNC パスは対象外です。
+
+macOS と Windows では `libopus` がなくても WebM/Opus を `ffmpeg` で再生できます。直接デコードを使う場合、macOS では Homebrew などの `libopus.0.dylib`、Windows では実行ファイルと同じディレクトリの `opus.dll`、`libopus-0.dll`、`libopus.dll` のいずれかを読み込みます。`mpv` のフォールバックは Linux と macOS のみです。
+
 ## Linuxで起動（Arch Linux）
 
 依存パッケージを導入します。
@@ -34,7 +72,7 @@ Googleログイン、アカウントライブラリの自動同期、非公開�
 sudo pacman -Syu --needed yt-dlp curl opus libpulse alsa-lib ffmpeg pcre2 noto-fonts-cjk
 ```
 
-ソースから実行する場合（Rust 1.85以上）:
+ソースから実行する場合（Rust 1.95以上）:
 
 ```sh
 cargo run --release
@@ -157,7 +195,10 @@ YouTubeによるアクセス拒否を解消するものではありません。
 ## テスト
 
 ```sh
-cargo test
+cargo test --locked
+# macOS・Windows で既定の音声出力と ffmpeg / ffprobe が使える場合
+# 無音の WAV・WebM の連続再生と音声デバイスのテストも実行
+cargo test --locked -- --include-ignored
 cd android
 ./gradlew :app:testDebugUnitTest
 ```

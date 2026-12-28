@@ -1,4 +1,4 @@
-//! 超省メモリ・HiDPI ネイティブ CPU フレームバッファ表示抽象（Wayland 遅延ダブルバッファ `wl_shm` / X11 `softbuffer`）。
+//! 超省メモリ・HiDPI ネイティブ CPU フレームバッファ表示抽象（Wayland 遅延ダブルバッファ `wl_shm` / X11・macOS・Windows `softbuffer`）。
 //!
 //! - `winit` が管理する `wp_viewport` / `buffer_scale` に合わせて `window.inner_size()` の
 //!   物理ピクセル等倍（1x / 1.5x / 2x 等）で描画し、ウィンドウ拡大時もドットが粗くならない鮮明な HiDPI 表示を実現する。
@@ -7,17 +7,21 @@
 //! - 描画が落ち着いた待機時（300ms 無操作後）に余剰 2 枚目バッファを破棄して 1 枚運用へ戻し、
 //!   最小化・非表示時は全バッファを即時解放する。
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use std::fs::File;
 use std::num::NonZeroU32;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use wayland_client::backend::{Backend, ObjectId};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool, wl_surface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use winit::window::Window;
+
+#[cfg(target_os = "linux")]
+use {
+	raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle},
+	std::fs::File,
+	std::os::fd::{AsFd, AsRawFd, FromRawFd},
+	std::sync::atomic::{AtomicBool, Ordering},
+	wayland_client::backend::{Backend, ObjectId},
+	wayland_client::globals::{GlobalListContents, registry_queue_init},
+	wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+	wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle},
+};
 
 /// 描画ターゲット寸法（物理バッファ寸法と描画スケール）。
 #[derive(Debug, Clone, Copy)]
@@ -28,16 +32,18 @@ pub struct FrameTarget {
 }
 
 pub enum DisplaySurface {
+	#[cfg(target_os = "linux")]
 	Wayland(Box<WaylandDisplay>),
-	X11(X11Display),
+	Soft(SoftDisplay),
 }
 
 impl DisplaySurface {
 	pub fn new(window: Arc<Window>) -> Option<Self> {
+		#[cfg(target_os = "linux")]
 		if let Some(wl) = WaylandDisplay::new(Arc::clone(&window)) {
 			return Some(Self::Wayland(Box::new(wl)));
 		}
-		X11Display::new(window).map(Self::X11)
+		SoftDisplay::new(window).map(Self::Soft)
 	}
 
 	/// ネイティブ物理解像度での描画ターゲット寸法と `pixels_per_point` を返す。
@@ -62,28 +68,28 @@ impl DisplaySurface {
 		F: FnOnce(&mut [u32]),
 	{
 		match self {
+			#[cfg(target_os = "linux")]
 			DisplaySurface::Wayland(wl) => wl.present_with(target, draw),
-			DisplaySurface::X11(x11) => {
-				x11.present_with(target.buf_w, target.buf_h, draw);
-				true
-			}
+			DisplaySurface::Soft(soft) => soft.present_with(target.buf_w, target.buf_h, draw),
 		}
 	}
 
 	/// 待機時に余剰な2枚目バッファがコンポジタから解放済みであれば破棄する。
 	/// 戻り値: これ以上の回収が不要なら `true`、まだ未解放で再確認が必要なら `false`。
-	pub fn try_reclaim(&mut self, roundtrip: bool) -> bool {
+	pub fn try_reclaim(&mut self, _roundtrip: bool) -> bool {
 		match self {
-			DisplaySurface::Wayland(wl) => wl.try_reclaim(roundtrip),
-			DisplaySurface::X11(_) => true,
+			#[cfg(target_os = "linux")]
+			DisplaySurface::Wayland(wl) => wl.try_reclaim(_roundtrip),
+			DisplaySurface::Soft(_) => true,
 		}
 	}
 
 	/// ウィンドウ最小化・非表示時にフレームバッファを完全解放する。
 	pub fn release_backing(&mut self) {
 		match self {
+			#[cfg(target_os = "linux")]
 			DisplaySurface::Wayland(wl) => wl.drop_buffers(),
-			DisplaySurface::X11(x11) => x11.drop_surface(),
+			DisplaySurface::Soft(soft) => soft.drop_surface(),
 		}
 	}
 }
@@ -92,8 +98,10 @@ impl DisplaySurface {
 // Wayland 正確サイズ遅延ダブルバッファ wl_shm 実装
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 struct WlState;
 
+#[cfg(target_os = "linux")]
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlState {
 	fn event(
 		_: &mut Self,
@@ -106,6 +114,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlState {
 	}
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<wl_shm::WlShm, ()> for WlState {
 	fn event(
 		_: &mut Self,
@@ -118,6 +127,7 @@ impl Dispatch<wl_shm::WlShm, ()> for WlState {
 	}
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<wl_shm_pool::WlShmPool, ()> for WlState {
 	fn event(
 		_: &mut Self,
@@ -130,6 +140,7 @@ impl Dispatch<wl_shm_pool::WlShmPool, ()> for WlState {
 	}
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WlState {
 	fn event(
 		_: &mut Self,
@@ -145,6 +156,7 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WlState {
 	}
 }
 
+#[cfg(target_os = "linux")]
 struct ExactShmBuffer {
 	_file: File,
 	ptr: *mut u32,
@@ -156,6 +168,7 @@ struct ExactShmBuffer {
 	released: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
 impl ExactShmBuffer {
 	fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<WlState>, width: i32, height: i32) -> Option<Self> {
 		let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
@@ -229,6 +242,7 @@ impl ExactShmBuffer {
 	}
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ExactShmBuffer {
 	fn drop(&mut self) {
 		self.buffer.destroy();
@@ -239,6 +253,7 @@ impl Drop for ExactShmBuffer {
 	}
 }
 
+#[cfg(target_os = "linux")]
 pub struct WaylandDisplay {
 	conn: Option<Connection>,
 	event_queue: EventQueue<WlState>,
@@ -250,6 +265,7 @@ pub struct WaylandDisplay {
 	_window: Arc<Window>,
 }
 
+#[cfg(target_os = "linux")]
 impl WaylandDisplay {
 	fn new(window: Arc<Window>) -> Option<Self> {
 		let RawDisplayHandle::Wayland(disp) = window.display_handle().ok()?.as_raw() else {
@@ -412,6 +428,7 @@ impl WaylandDisplay {
 	}
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for WaylandDisplay {
 	fn drop(&mut self) {
 		self.buffers = [None, None];
@@ -421,17 +438,17 @@ impl Drop for WaylandDisplay {
 }
 
 // ---------------------------------------------------------------------------
-// X11 フォールバック（softbuffer）
+// X11・macOS・Windows 共通の softbuffer 描画
 // ---------------------------------------------------------------------------
 
-pub struct X11Display {
+pub struct SoftDisplay {
 	window: Arc<Window>,
 	context: softbuffer::Context<Arc<Window>>,
 	surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
 	size: (u32, u32),
 }
 
-impl X11Display {
+impl SoftDisplay {
 	fn new(window: Arc<Window>) -> Option<Self> {
 		let context = softbuffer::Context::new(Arc::clone(&window)).ok()?;
 		let surface = softbuffer::Surface::new(&context, Arc::clone(&window)).ok()?;
@@ -443,30 +460,31 @@ impl X11Display {
 		})
 	}
 
-	fn present_with<F>(&mut self, width: usize, height: usize, draw: F)
+	fn present_with<F>(&mut self, width: usize, height: usize, draw: F) -> bool
 	where
 		F: FnOnce(&mut [u32]),
 	{
 		let (Some(w), Some(h)) = (NonZeroU32::new(width as u32), NonZeroU32::new(height as u32)) else {
-			return;
+			return false;
 		};
 		if self.surface.is_none() {
 			self.surface = softbuffer::Surface::new(&self.context, Arc::clone(&self.window)).ok();
 			self.size = (0, 0);
 		}
 		let Some(surface) = self.surface.as_mut() else {
-			return;
+			return false;
 		};
 		if self.size != (w.get(), h.get()) {
 			if surface.resize(w, h).is_err() {
-				return;
+				return false;
 			}
 			self.size = (w.get(), h.get());
 		}
-		if let Ok(mut buffer) = surface.buffer_mut() {
-			draw(&mut buffer);
-			let _ = buffer.present();
-		}
+		let Ok(mut buffer) = surface.buffer_mut() else {
+			return false;
+		};
+		draw(&mut buffer);
+		buffer.present().is_ok()
 	}
 
 	fn drop_surface(&mut self) {

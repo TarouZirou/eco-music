@@ -1,12 +1,19 @@
 # Third-party dependencies
 
-## Linux (Rust) アプリ
+## デスクトップ（Linux / macOS / Windows、Rust）アプリ
 
 | Dependency | License | Source |
 |---|---|---|
 | egui / egui-winit 0.36 | MIT OR Apache-2.0 | https://github.com/emilk/egui/tree/0.36.1 |
 | winit 0.30 | Apache-2.0 | https://github.com/rust-windowing/winit |
 | softbuffer 0.4 | MIT OR Apache-2.0 | https://github.com/rust-windowing/softbuffer |
+| memmap2 0.9 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
+| libloading 0.8 | ISC | https://github.com/nagisa/rust_libloading |
+| CPAL 0.16 (macOS / Windows) | Apache-2.0 | https://github.com/RustAudio/cpal |
+| rfd 0.15 (macOS / Windows) | MIT | https://github.com/PolyMeilex/rfd |
+| command-group 5 (Windows) | Apache-2.0 OR MIT | https://github.com/watchexec/command-group |
+| pcre2 / pcre2-sys 0.2 (macOS / Windows) | Unlicense OR MIT | https://github.com/BurntSushi/rust-pcre2 |
+| PCRE2 | BSD-3-Clause | https://github.com/PCRE2Project/pcre2 |
 | wayland-client / wayland-backend 0.31 / 0.3 | MIT | https://github.com/Smithay/wayland-rs |
 | raw-window-handle 0.6 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/raw-window-handle |
 | zune-jpeg / zune-core 0.5 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
@@ -20,6 +27,7 @@
 | mpv (optional external fallback, not bundled) | GPL-2.0-or-later or LGPL-2.1-or-later, depending on build | https://github.com/mpv-player/mpv |
 | yt-dlp (external, not bundled) | Unlicense; distributions may include differently licensed dependencies | https://github.com/yt-dlp/yt-dlp |
 | curl (external, not bundled) | curl (MIT/X derivate) | https://curl.se/ |
+| FFmpeg / ffprobe (external, not bundled) | Depends on the installed build | https://ffmpeg.org/ |
 
 ## Android (Java) アプリ
 

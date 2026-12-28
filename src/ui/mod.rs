@@ -11,6 +11,7 @@ use eco_music::bookmarks::{self, Bookmark};
 use eco_music::expr;
 use eco_music::extract::{self, PageCursor, Track};
 use eco_music::i18n::{Lang, Strings};
+#[cfg(unix)]
 use eco_music::player::{self, PlayerHandle};
 use eco_music::search::SearchRegex;
 use eco_music::settings::{self, RepeatMode, Settings};
@@ -19,6 +20,7 @@ use eco_music::thumbnail;
 use eco_music::urls;
 use rand::SeedableRng;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +33,7 @@ enum StatusState {
 	Loading,
 	LoadingMore,
 	FetchingAudio,
+	#[cfg(unix)]
 	StartingPlayer,
 	Playing,
 	Buffering,
@@ -48,6 +51,7 @@ enum StatusState {
 
 enum PlaybackBackend {
 	Native(AudioEngine),
+	#[cfg(unix)]
 	Mpv {
 		handle: PlayerHandle,
 		ready: bool,
@@ -116,7 +120,10 @@ impl EcoMusic {
 	pub fn new(ctx: egui::Context, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
 		let (tx, events) = mpsc::channel();
 		let use_native_audio = audio::native_available();
+		#[cfg(unix)]
 		let tools_ok = use_native_audio || player::has_required_tools();
+		#[cfg(windows)]
+		let tools_ok = use_native_audio;
 		let cfg = settings::read(&settings_path());
 		let lang = cfg.lang.unwrap_or_else(Lang::detect_system);
 		let tr = lang.strings();
@@ -201,6 +208,7 @@ impl EcoMusic {
 			StatusState::Loading => tr.status_loading.to_owned(),
 			StatusState::LoadingMore => tr.status_loading_more.to_owned(),
 			StatusState::FetchingAudio => tr.status_fetching_audio.to_owned(),
+			#[cfg(unix)]
 			StatusState::StartingPlayer => tr.status_starting_player.to_owned(),
 			StatusState::Playing => {
 				if self.use_native_audio {
@@ -267,6 +275,7 @@ impl EcoMusic {
 		if let Some(backend) = self.backend.take() {
 			match backend {
 				PlaybackBackend::Native(mut engine) => engine.close(),
+				#[cfg(unix)]
 				PlaybackBackend::Mpv { mut handle, .. } => handle.close(),
 			}
 		}
@@ -469,11 +478,12 @@ impl EcoMusic {
 		if !self.ready || self.tracks.is_empty() {
 			return;
 		}
-		if self.use_native_audio {
-			self.play_native(selected);
-		} else {
+		#[cfg(unix)]
+		if !self.use_native_audio {
 			self.play_mpv(selected);
+			return;
 		}
+		self.play_native(selected);
 	}
 
 	/// 再生順 `(queue_indices, start_index)` を組み立てる。
@@ -541,6 +551,7 @@ impl EcoMusic {
 		self.status = StatusState::FetchingAudio;
 	}
 
+	#[cfg(unix)]
 	fn play_mpv(&mut self, selected: bool) {
 		if self.backend.is_none() {
 			let Some(handle) = player::start(self.event_tx.clone(), self.wake.clone()) else {
@@ -569,6 +580,7 @@ impl EcoMusic {
 		self.start_mpv_queue(selected);
 	}
 
+	#[cfg(unix)]
 	fn start_mpv_queue(&mut self, selected: bool) {
 		let (order, start_index) = self.build_queue_order(selected);
 		if order.is_empty() {
@@ -639,11 +651,13 @@ impl EcoMusic {
 		let range = self.active_ab_range();
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.set_ab_loop(range),
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => self.apply_mpv_ab_loop(handle, range),
 			None => {}
 		}
 	}
 
+	#[cfg(unix)]
 	fn apply_mpv_ab_loop(&self, handle: &PlayerHandle, range: Option<(f64, f64)>) {
 		match range {
 			Some((a, b)) => {
@@ -719,6 +733,7 @@ impl EcoMusic {
 		self.position = clamped;
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.seek(clamped),
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => {
 				handle.command(&[json!("seek"), json!(clamped), json!("absolute")]);
 			}
@@ -726,6 +741,7 @@ impl EcoMusic {
 		}
 	}
 
+	#[cfg(unix)]
 	fn apply_mpv_repeat(&self, handle: &PlayerHandle) {
 		let (loop_pl, loop_file) = match self.repeat {
 			RepeatMode::Off | RepeatMode::AbLoop => ("no", "no"),
@@ -751,6 +767,7 @@ impl EcoMusic {
 				engine.set_repeat(self.repeat);
 				engine.set_ab_loop(self.active_ab_range());
 			}
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => self.apply_mpv_repeat(handle),
 			None => {}
 		}
@@ -759,6 +776,7 @@ impl EcoMusic {
 	fn apply_volume(&self) {
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.set_volume(self.volume),
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => handle.command(&[
 				json!("set_property"),
 				json!("volume"),
@@ -786,6 +804,7 @@ impl EcoMusic {
 	fn transport_prev(&self) {
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.prev(),
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => {
 				handle.command(&[json!("playlist-prev"), json!("weak")]);
 			}
@@ -797,6 +816,7 @@ impl EcoMusic {
 		self.paused = !self.paused;
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.toggle_pause(),
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => {
 				handle.command(&[json!("cycle"), json!("pause")]);
 			}
@@ -807,6 +827,7 @@ impl EcoMusic {
 	fn transport_next(&self) {
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.next(),
+			#[cfg(unix)]
 			Some(PlaybackBackend::Mpv { handle, .. }) => {
 				handle.command(&[json!("playlist-next"), json!("weak")]);
 			}
@@ -864,6 +885,7 @@ impl EcoMusic {
 
 	pub fn handle_event(&mut self, event: EcoEvent) {
 		match event {
+			#[cfg(unix)]
 			EcoEvent::Ready => {
 				self.ready = true;
 				let mut pending = None;
@@ -1464,7 +1486,11 @@ impl EcoMusic {
 					let mode_tag = if !self.playback_active || self.backend.is_none() {
 						"IDLE"
 					} else if self.use_native_audio {
-						"OPUS"
+						if cfg!(target_os = "linux") {
+							"OPUS"
+						} else {
+							"PCM"
+						}
 					} else {
 						"MPV"
 					};
@@ -2008,7 +2034,17 @@ fn lcd_ab_chip(ui: &mut egui::Ui, label: &str, color: egui::Color32, tip: &str) 
 	resp.on_hover_text(tip)
 }
 
+#[cfg(any(target_os = "macos", windows))]
+fn pick_local_via_dialog(title: &str) -> Option<String> {
+	rfd::FileDialog::new()
+		.set_title(title)
+		.add_filter("Audio", &urls::AUDIO_EXTENSIONS)
+		.pick_file()
+		.map(|path| path.to_string_lossy().into_owned())
+}
+
 /// `zenity` または `kdialog` が導入されていればファイル選択ダイアログを開く（ゼロ常駐依存）。
+#[cfg(target_os = "linux")]
 fn pick_local_via_dialog(title: &str) -> Option<String> {
 	if player::find_executable("zenity").is_some()
 		&& let Ok(out) = std::process::Command::new("zenity")
@@ -2067,6 +2103,14 @@ impl Drop for EcoMusic {
 }
 
 fn config_dir() -> PathBuf {
+	#[cfg(target_os = "macos")]
+	let config = std::env::home_dir().expect("home directory").join("Library/Application Support");
+	#[cfg(windows)]
+	let config = std::env::var_os("APPDATA")
+		.map(PathBuf::from)
+		.filter(|p| p.is_absolute())
+		.unwrap_or_else(|| std::env::home_dir().expect("user profile").join("AppData/Roaming"));
+	#[cfg(target_os = "linux")]
 	let config = std::env::var_os("XDG_CONFIG_HOME")
 		.map(PathBuf::from)
 		.filter(|p| p.is_absolute())

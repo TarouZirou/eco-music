@@ -1,4 +1,4 @@
-//! インプロセス超省メモリ音声再生エンジン（WebM/Opus + ローカル/非Opus `ffmpeg` + PipeWire-Pulse/ALSA）。
+//! インプロセス超省メモリ音声再生エンジン（WebM/Opus + ローカル/非Opus `ffmpeg` + PipeWire-Pulse/ALSA・CoreAudio・WASAPI）。
 //!
 //! - 1.5 MiB の有界リングバッファへ 512 KiB チャンク単位で先行取得（常駐 HTTP/TLS 0 B）。
 //! - 次曲の URL 解決だけでなく**先頭 512 KiB（約 30〜60 秒分の音声データ）までバックグラウンドでプリロード**し、
@@ -7,6 +7,7 @@
 //! - 3 段階リピート（`Off` / `All` / `One`）対応。
 
 pub mod opus;
+#[cfg_attr(any(target_os = "macos", windows), path = "output_cpal.rs")]
 pub mod output;
 pub mod resolver;
 pub mod stream;
@@ -14,7 +15,7 @@ pub mod webm;
 
 use crate::EcoEvent;
 use crate::extract::Track;
-use crate::player;
+use crate::process::{ChildGroup, find_executable, tool};
 use crate::settings::RepeatMode;
 use opus::{MAX_FRAME_SAMPLES, OPUS_CHANNELS, OpusDecoder};
 use output::AudioSink;
@@ -22,9 +23,8 @@ use resolver::ResolvedTrack;
 use serde_json::json;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,11 +46,18 @@ pub enum AudioCommand {
 	Quit,
 }
 
-/// インプロセス再生エンジンを利用できるか（`yt-dlp`, `curl`, `libopus` が揃っているか）。
+/// macOS と Windows のローカル再生にはネットワーク用ツールを要求しない。
 pub fn native_available() -> bool {
-	player::find_executable("yt-dlp").is_some()
-		&& player::find_executable("curl").is_some()
-		&& opus::is_available()
+	#[cfg(target_os = "linux")]
+	{
+		find_executable("yt-dlp").is_some()
+			&& find_executable("curl").is_some()
+			&& opus::is_available()
+	}
+	#[cfg(any(target_os = "macos", windows))]
+	{
+		find_executable("ffmpeg").is_some() || opus::is_available()
+	}
 }
 
 pub struct AudioEngine {
@@ -558,7 +565,7 @@ fn engine_loop(
 				&volume,
 				&ab_loop,
 			)
-		} else if resolved.is_webm_opus {
+		} else if resolved.is_webm_opus && opus::is_available() {
 			play_webm_opus(
 				&resolved,
 				initial_chunk,
@@ -1023,10 +1030,10 @@ fn play_local_file(
 		}
 	}
 
-	if player::find_executable("ffmpeg").is_none() {
+	if find_executable("ffmpeg").is_none() {
 		return PlayOutcome::Error;
 	}
-	let mut cmd = Command::new("ffmpeg");
+	let mut cmd = tool("ffmpeg");
 	cmd.args(["-v", "error", "-nostdin"]);
 	if seek_secs > 0.1 {
 		cmd.args(["-ss", &format!("{seek_secs:.3}")]);
@@ -1037,17 +1044,12 @@ fn play_local_file(
 		.args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.process_group(0);
-	let Ok(mut child) = cmd.spawn() else {
+		.stderr(Stdio::null());
+	let Ok(mut group) = ChildGroup::spawn(&mut cmd) else {
 		return PlayOutcome::Error;
 	};
-	let pid = child.id() as libc::pid_t;
-	let Some(stdout) = child.stdout.take() else {
-		unsafe {
-			libc::kill(-pid, libc::SIGKILL);
-		}
-		let _ = child.wait();
+	let Some(stdout) = group.child().stdout.take() else {
+		group.terminate(true);
 		return PlayOutcome::Error;
 	};
 	let outcome = pump_pcm_stdout(
@@ -1061,10 +1063,7 @@ fn play_local_file(
 		volume,
 		ab_loop,
 	);
-	unsafe {
-		libc::kill(-pid, libc::SIGKILL);
-	}
-	let _ = child.wait();
+	group.terminate(true);
 	outcome
 }
 
@@ -1083,10 +1082,10 @@ fn play_ffmpeg_pcm(
 	volume: &AtomicU32,
 	ab_loop: &(AtomicU64, AtomicU64),
 ) -> PlayOutcome {
-	if player::find_executable("ffmpeg").is_none() {
+	if find_executable("ffmpeg").is_none() {
 		return PlayOutcome::Error;
 	}
-	let mut cmd = Command::new("ffmpeg");
+	let mut cmd = tool("ffmpeg");
 	cmd.args(["-v", "error", "-nostdin", "-i", "pipe:0"]);
 	if seek_secs > 0.1 {
 		cmd.args(["-ss", &format!("{seek_secs:.3}")]);
@@ -1095,17 +1094,12 @@ fn play_ffmpeg_pcm(
 		.args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"])
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.process_group(0);
-	let Ok(mut child) = cmd.spawn() else {
+		.stderr(Stdio::null());
+	let Ok(mut group) = ChildGroup::spawn(&mut cmd) else {
 		return PlayOutcome::Error;
 	};
-	let pid = child.id() as libc::pid_t;
-	let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-		unsafe {
-			libc::kill(-pid, libc::SIGKILL);
-		}
-		let _ = child.wait();
+	let (Some(mut stdin), Some(stdout)) = (group.child().stdin.take(), group.child().stdout.take()) else {
+		group.terminate(true);
 		return PlayOutcome::Error;
 	};
 
@@ -1155,10 +1149,7 @@ fn play_ffmpeg_pcm(
 	);
 
 	feeder_cancel.store(true, Ordering::SeqCst);
-	unsafe {
-		libc::kill(-pid, libc::SIGKILL);
-	}
-	let _ = child.wait();
+	group.terminate(true);
 	let _ = feeder.join();
 	outcome
 }

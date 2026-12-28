@@ -1,13 +1,13 @@
 //! 単一トラックの音声ストリームURL・メタデータを解決する（YouTube / SoundCloud / Bandcamp / 検索クエリ / ローカル）。
 
 use crate::extract::{Track, TrackSource};
+use crate::process::{ChildGroup, tool};
 use crate::urls;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -162,7 +162,7 @@ fn resolve_search_match(
 }
 
 fn fetch_search_candidates(search_spec: &str, cancel: &AtomicBool) -> Vec<SearchCandidate> {
-	let mut cmd = Command::new("yt-dlp");
+	let mut cmd = tool("yt-dlp");
 	cmd
 		.args([
 			"--ignore-config",
@@ -177,14 +177,12 @@ fn fetch_search_candidates(search_spec: &str, cancel: &AtomicBool) -> Vec<Search
 		])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.process_group(0);
-	let Ok(mut child) = cmd.spawn() else {
+		.stderr(Stdio::null());
+	let Ok(mut group) = ChildGroup::spawn(&mut cmd) else {
 		return Vec::new();
 	};
-	let Some(mut stdout) = child.stdout.take() else {
-		let _ = child.kill();
-		let _ = child.wait();
+	let Some(mut stdout) = group.child().stdout.take() else {
+		group.terminate(true);
 		return Vec::new();
 	};
 	let reader = std::thread::spawn(move || {
@@ -193,24 +191,17 @@ fn fetch_search_candidates(search_spec: &str, cancel: &AtomicBool) -> Vec<Search
 		buf
 	});
 	let deadline = Instant::now() + Duration::from_secs(15);
-	let pid = child.id() as libc::pid_t;
 	loop {
 		if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = reader.join();
 			return Vec::new();
 		}
-		match child.try_wait() {
+		match group.child().try_wait() {
 			Ok(Some(_)) if reader.is_finished() => break,
 			Ok(Some(_)) | Ok(None) => {}
 			Err(_) => {
-				unsafe {
-					libc::kill(-pid, libc::SIGKILL);
-				}
-				let _ = child.wait();
+				group.terminate(true);
 				let _ = reader.join();
 				return Vec::new();
 			}
@@ -361,7 +352,7 @@ fn pick_best_search_candidate(
 
 /// ローカル音声ファイルの再生時間を `ffprobe` があれば軽量に取得する（失敗時は `None`）。
 fn probe_local_duration(path: &std::path::Path) -> Option<f64> {
-	let out = Command::new("ffprobe")
+	let out = tool("ffprobe")
 		.args([
 			"-v",
 			"error",
@@ -392,7 +383,7 @@ fn resolve_via_ytdlp(
 	if cancel.load(Ordering::Relaxed) {
 		return Err("キャンセルされました");
 	}
-	let mut cmd = Command::new("yt-dlp");
+	let mut cmd = tool("yt-dlp");
 	cmd
 		.args([
 			"--ignore-config",
@@ -410,13 +401,11 @@ fn resolve_via_ytdlp(
 		])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.process_group(0);
+		.stderr(Stdio::null());
 
-	let mut child = cmd
-		.spawn()
+	let mut group = ChildGroup::spawn(&mut cmd)
 		.map_err(|_| "yt-dlp を起動できません。インストールを確認してください。")?;
-	let mut stdout = child.stdout.take().ok_or("yt-dlp の出力を取得できません")?;
+	let mut stdout = group.child().stdout.take().ok_or("yt-dlp の出力を取得できません")?;
 	let reader = std::thread::spawn(move || {
 		let mut buf = Vec::with_capacity(16 * 1024);
 		let _ = stdout.read_to_end(&mut buf);
@@ -424,33 +413,23 @@ fn resolve_via_ytdlp(
 	});
 
 	let deadline = Instant::now() + RESOLVE_TIMEOUT;
-	let pid = child.id() as libc::pid_t;
 	let status = loop {
 		if cancel.load(Ordering::Relaxed) {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = reader.join();
 			return Err("キャンセルされました");
 		}
-		match child.try_wait() {
+		match group.child().try_wait() {
 			Ok(Some(st)) if reader.is_finished() => break st,
 			Ok(Some(_)) | Ok(None) => {}
 			Err(_) => {
-				unsafe {
-					libc::kill(-pid, libc::SIGKILL);
-				}
-				let _ = child.wait();
+				group.terminate(true);
 				let _ = reader.join();
 				return Err("音声URLの取得に失敗しました");
 			}
 		}
 		if Instant::now() >= deadline {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = reader.join();
 			return Err("音声URLの取得がタイムアウトしました");
 		}

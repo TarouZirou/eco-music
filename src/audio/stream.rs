@@ -5,10 +5,10 @@
 //! YouTube URL の IP 署名（IPv4/IPv6）に合わせて `-4`/`-6` と `User-Agent` を付与して 403 を防ぐ。
 
 use super::resolver::IpFamily;
+use crate::process::{ChildGroup, tool};
 use std::collections::VecDeque;
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -386,7 +386,7 @@ fn fetch_range_chunk(
 ) -> Result<Vec<u8>, FetchErr> {
 	let range = format!("{start}-{end}");
 	let max_len = (end.saturating_sub(start) + 1) as usize;
-	let mut cmd = Command::new("curl");
+	let mut cmd = tool("curl");
 	cmd.args([
 		"-sS",
 		"-L",
@@ -413,12 +413,11 @@ fn fetch_range_chunk(
 		.args(["-r", &range, "--", url])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.process_group(0);
+		.stderr(Stdio::piped());
 
-	let mut child = cmd.spawn().map_err(|_| FetchErr::Transient)?;
-	let stdout = child.stdout.take().ok_or(FetchErr::Transient)?;
-	let stderr = child.stderr.take().ok_or(FetchErr::Transient)?;
+	let mut group = ChildGroup::spawn(&mut cmd).map_err(|_| FetchErr::Transient)?;
+	let stdout = group.child().stdout.take().ok_or(FetchErr::Transient)?;
+	let stderr = group.child().stderr.take().ok_or(FetchErr::Transient)?;
 
 	let out_reader = std::thread::spawn(move || {
 		let mut buf = Vec::with_capacity(max_len.min(512 * 1024));
@@ -432,35 +431,25 @@ fn fetch_range_chunk(
 	});
 
 	let deadline = Instant::now() + CHUNK_TIMEOUT;
-	let pid = child.id() as libc::pid_t;
 	let status = loop {
 		if cancel.load(Ordering::Relaxed) {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = out_reader.join();
 			let _ = err_reader.join();
 			return Err(FetchErr::Cancelled);
 		}
-		match child.try_wait() {
+		match group.child().try_wait() {
 			Ok(Some(st)) if out_reader.is_finished() && err_reader.is_finished() => break st,
 			Ok(Some(_)) | Ok(None) => {}
 			Err(_) => {
-				unsafe {
-					libc::kill(-pid, libc::SIGKILL);
-				}
-				let _ = child.wait();
+				group.terminate(true);
 				let _ = out_reader.join();
 				let _ = err_reader.join();
 				return Err(FetchErr::Transient);
 			}
 		}
 		if Instant::now() >= deadline {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = out_reader.join();
 			let _ = err_reader.join();
 			return Err(FetchErr::Transient);

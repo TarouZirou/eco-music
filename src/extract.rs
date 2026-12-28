@@ -3,6 +3,7 @@
 //! 省メモリ化: `--lazy-playlist` + 1行ずつのストリーミング解析により、巨大リストでも
 //! パース時のピークメモリをO(1)に抑える。
 
+use crate::process::{ChildGroup, tool};
 use crate::urls::{self, InputKind, SpotifyKind};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -384,6 +385,10 @@ pub fn load_source(value: &str, cancel: &AtomicBool) -> Result<LoadedSource, Ext
 }
 
 fn load_single_kind(kind: InputKind, cancel: &AtomicBool) -> Result<LoadedSource, ExtractError> {
+	#[cfg(any(target_os = "macos", windows))]
+	if !matches!(kind, InputKind::LocalPath(_)) && crate::process::find_executable(YT_DLP).is_none() {
+		return Err(ExtractError::NotFound);
+	}
 	let canonical_url = kind.canonical();
 	match kind {
 		InputKind::LocalPath(path) => load_local_path(&path, canonical_url),
@@ -474,7 +479,7 @@ pub fn load_next_page(cursor: PageCursor, cancel: &AtomicBool) -> Result<LoadedP
 		PageCursor::YouTubePlaylist { url, next_start } => {
 			let end = next_start + PAGE_SIZE - 1;
 			let range = format!("{next_start}-{end}");
-			let mut cmd = Command::new(YT_DLP);
+			let mut cmd = tool(YT_DLP);
 			cmd
 				.args([
 					"--ignore-config",
@@ -509,7 +514,7 @@ pub fn load_next_page(cursor: PageCursor, cancel: &AtomicBool) -> Result<LoadedP
 		PageCursor::RemoteYtdlp { url, next_start } => {
 			let end = next_start + PAGE_SIZE - 1;
 			let range = format!("{next_start}-{end}");
-			let mut cmd = Command::new(YT_DLP);
+			let mut cmd = tool(YT_DLP);
 			cmd
 				.args([
 					"--ignore-config",
@@ -610,7 +615,7 @@ fn load_youtube_playlist_first_page(
 	cancel: &AtomicBool,
 ) -> Result<LoadedSource, ExtractError> {
 	let range = format!("1-{PAGE_SIZE}");
-	let mut cmd = Command::new(YT_DLP);
+	let mut cmd = tool(YT_DLP);
 	cmd
 		.args([
 			"--ignore-config",
@@ -758,7 +763,7 @@ fn load_remote_ytdlp_first_page(
 	cancel: &AtomicBool,
 ) -> Result<LoadedSource, ExtractError> {
 	let range = format!("1-{PAGE_SIZE}");
-	let mut cmd = Command::new(YT_DLP);
+	let mut cmd = tool(YT_DLP);
 	cmd
 		.args([
 			"--ignore-config",
@@ -801,7 +806,7 @@ fn load_remote_ytdlp_first_page(
 
 /// 単発 `curl` で公開 HTML ページ（Spotify Embed / Apple Music）を取得する（最大 4 MiB）。
 fn fetch_public_html(url: &str, cancel: &AtomicBool) -> Result<String, ExtractError> {
-	let mut cmd = Command::new("curl");
+	let mut cmd = tool("curl");
 	cmd.args([
 		"-sSL",
 		"--fail",
@@ -875,7 +880,7 @@ fn post_spotify_pathfinder(
 	cancel: &AtomicBool,
 ) -> Result<String, ExtractError> {
 	let auth = format!("Authorization: Bearer {token}");
-	let mut cmd = Command::new("curl");
+	let mut cmd = tool("curl");
 	cmd.args([
 		"-sSL",
 		"--fail",
@@ -1404,7 +1409,7 @@ pub fn load_playlist(
 	cancel: &AtomicBool,
 ) -> Result<(String, Vec<Track>), ExtractError> {
 	let url = urls::playlist_url(value).map_err(ExtractError::Invalid)?;
-	let mut cmd = Command::new(YT_DLP);
+	let mut cmd = tool(YT_DLP);
 	cmd
 		.args([
 			"--ignore-config",
@@ -1511,13 +1516,11 @@ fn run_streaming_playlist_allow_empty(
 	cancel: &AtomicBool,
 	timeout: Duration,
 ) -> Result<(String, Vec<Track>, usize), ExtractError> {
-	use std::os::unix::process::CommandExt;
 	cmd
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.process_group(0);
-	let mut child = match cmd.spawn() {
+		.stderr(Stdio::piped());
+	let mut group = match ChildGroup::spawn(cmd) {
 		Ok(c) => c,
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ExtractError::NotFound),
 		Err(_) => {
@@ -1526,8 +1529,8 @@ fn run_streaming_playlist_allow_empty(
 			));
 		}
 	};
-	let stdout_pipe = child.stdout.take().expect("piped stdout");
-	let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+	let stdout_pipe = group.child().stdout.take().expect("piped stdout");
+	let mut stderr_pipe = group.child().stderr.take().expect("piped stderr");
 
 	let out_thread = std::thread::spawn(move || {
 		let mut reader = BufReader::with_capacity(8 * 1024, stdout_pipe);
@@ -1559,32 +1562,32 @@ fn run_streaming_playlist_allow_empty(
 	let deadline = Instant::now() + timeout;
 	let status = loop {
 		if cancel.load(Ordering::Relaxed) {
-			kill_group(&mut child, true);
+			group.terminate(true);
 			let _ = out_thread.join();
 			let _ = err_thread.join();
 			return Err(ExtractError::Cancelled);
 		}
-		match child.try_wait() {
+		match group.child().try_wait() {
 			Ok(Some(status)) if out_thread.is_finished() && err_thread.is_finished() => {
 				break status;
 			}
 			Ok(Some(_)) | Ok(None) => {}
 			Err(_) => {
-				kill_group(&mut child, true);
+				group.terminate(true);
 				let _ = out_thread.join();
 				let _ = err_thread.join();
 				return Err(ExtractError::Failed("yt-dlp の実行に失敗しました"));
 			}
 		}
 		if Instant::now() >= deadline {
-			kill_group(&mut child, false);
+			group.terminate(false);
 			let _ = out_thread.join();
 			let _ = err_thread.join();
 			return Err(ExtractError::Timeout);
 		}
 		std::thread::sleep(Duration::from_millis(50));
 	};
-	kill_group(&mut child, true);
+	group.terminate(true);
 	let (playlist_title, tracks, raw_lines) = out_thread.join().unwrap_or_default();
 	let _ = err_thread.join();
 	if !status.success() && tracks.is_empty() && raw_lines == 0 {
@@ -1606,13 +1609,11 @@ pub fn run_extractor(
 	cancel: &AtomicBool,
 	timeout: Duration,
 ) -> Result<String, ExtractError> {
-	use std::os::unix::process::CommandExt;
 	cmd
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.process_group(0);
-	let mut child = match cmd.spawn() {
+		.stderr(Stdio::piped());
+	let mut group = match ChildGroup::spawn(cmd) {
 		Ok(c) => c,
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ExtractError::NotFound),
 		Err(_) => {
@@ -1621,8 +1622,8 @@ pub fn run_extractor(
 			));
 		}
 	};
-	let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-	let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+	let mut stdout_pipe = group.child().stdout.take().expect("piped stdout");
+	let mut stderr_pipe = group.child().stderr.take().expect("piped stderr");
 	let out_thread = std::thread::spawn(move || {
 		let mut buf = Vec::new();
 		let _ = stdout_pipe.read_to_end(&mut buf);
@@ -1637,26 +1638,26 @@ pub fn run_extractor(
 	let deadline = Instant::now() + timeout;
 	let status = loop {
 		if cancel.load(Ordering::Relaxed) {
-			kill_group(&mut child, true);
+			group.terminate(true);
 			let _ = out_thread.join();
 			let _ = err_thread.join();
 			return Err(ExtractError::Cancelled);
 		}
-		match child.try_wait() {
+		match group.child().try_wait() {
 			Ok(Some(status)) if out_thread.is_finished() && err_thread.is_finished() => {
 				break status;
 			}
 			Ok(Some(_)) => {}
 			Ok(None) => {}
 			Err(_) => {
-				kill_group(&mut child, true);
+				group.terminate(true);
 				let _ = out_thread.join();
 				let _ = err_thread.join();
 				return Err(ExtractError::Failed("yt-dlp の実行に失敗しました"));
 			}
 		}
 		if Instant::now() >= deadline {
-			kill_group(&mut child, false);
+			group.terminate(false);
 			let _ = out_thread.join();
 			let _ = err_thread.join();
 			return Err(ExtractError::Timeout);
@@ -1664,7 +1665,7 @@ pub fn run_extractor(
 		std::thread::sleep(Duration::from_millis(50));
 	};
 	// EOF does not guarantee that all descendants have exited.
-	kill_group(&mut child, true);
+	group.terminate(true);
 	let stdout = out_thread.join().unwrap_or_default();
 	let _ = err_thread.join();
 	if status.success() {
@@ -1676,38 +1677,6 @@ pub fn run_extractor(
 			"再生リストを取得できません。公開設定・通信・yt-dlpの更新を確認してください。",
 		))
 	}
-}
-
-/// SIGTERM→最大1秒待機→SIGKILL でプロセスグループを停止する。
-fn kill_group(child: &mut std::process::Child, immediate: bool) {
-	let pid = child.id() as libc::pid_t;
-	unsafe {
-		if immediate {
-			libc::kill(-pid, libc::SIGKILL);
-		} else {
-			libc::kill(-pid, libc::SIGTERM);
-		}
-	}
-	let deadline = Instant::now() + Duration::from_secs(1);
-	loop {
-		if immediate {
-			break;
-		}
-		let exited = child.try_wait().map(|s| s.is_some()).unwrap_or(false);
-		// A descendant can retain the pipes after the group leader exits.
-		let group_alive = unsafe { libc::kill(-pid, 0) == 0 };
-		if exited && !group_alive {
-			break;
-		}
-		if Instant::now() >= deadline {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			break;
-		}
-		std::thread::sleep(Duration::from_millis(50));
-	}
-	let _ = child.wait();
 }
 
 /// yt-dlpの `--dump-single-json` 出力を型付きデシリアライズで解析する（DOM構築なし・上限なし）。
@@ -1773,6 +1742,7 @@ pub fn parse_playlist_lines(lines: &str) -> Result<(String, Vec<Track>), Extract
 mod tests {
 	use super::*;
 
+	#[cfg(unix)]
 	#[test]
 	fn timeout_covers_inherited_stdout_and_stderr() {
 		for redirect in ["2>/dev/null", ">/dev/null"] {
@@ -1789,6 +1759,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn cancellation_covers_inherited_pipes() {
 		let cancel = AtomicBool::new(false);
@@ -1806,6 +1777,7 @@ mod tests {
 		});
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn collects_output_after_leader_exits() {
 		let mut cmd = Command::new("sh");

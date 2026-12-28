@@ -2,9 +2,8 @@
 
 use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::Path;
 
 /// 4 段階リピートモード: `Off (No Repeat)` → `All (Repeat)` → `One (1曲リピート)` → `AbLoop (A-B リピート)` → `Off`。
@@ -73,35 +72,7 @@ pub fn read(path: &Path) -> Settings {
 }
 
 pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
-	if let Some(parent) = path.parent() {
-		fs::create_dir_all(parent)?;
-	}
-	let json = serde_json::to_string_pretty(settings)
-		.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-	let (tmp, mut file) = loop {
-		let tmp = path.with_file_name(format!(
-			".eco-settings-{:032x}.tmp",
-			rand::random::<u128>()
-		));
-		match OpenOptions::new()
-			.write(true)
-			.create_new(true)
-			.mode(0o600)
-			.open(&tmp)
-		{
-			Ok(file) => break (tmp, file),
-			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-			Err(e) => return Err(e),
-		}
-	};
-	let res = (|| {
-		file.write_all(json.as_bytes())?;
-		fs::rename(&tmp, path)
-	})();
-	if res.is_err() {
-		let _ = fs::remove_file(&tmp);
-	}
-	res
+	crate::storage::save_json(path, "settings", settings)
 }
 
 #[cfg(test)]
@@ -116,16 +87,44 @@ mod tests {
 		assert_eq!(RepeatMode::AbLoop.next(), RepeatMode::Off);
 	}
 
+	#[cfg(windows)]
+	#[test]
+	fn blocked_replace_preserves_settings_and_allows_later_save() {
+		use std::os::windows::fs::OpenOptionsExt;
+
+		let dir = std::env::temp_dir().join(format!("eco-locked-{}", rand::random::<u64>()));
+		let path = dir.join("settings.json");
+		let initial = Settings {
+			volume: 0.5,
+			..Settings::default()
+		};
+		save(&path, &initial).unwrap();
+		let file = fs::OpenOptions::new()
+			.read(true)
+			.share_mode(0)
+			.open(&path)
+			.unwrap();
+		let settings = Settings::default();
+		assert!(save(&path, &settings).is_err());
+		drop(file);
+		assert_eq!(read(&path), initial);
+		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+		save(&path, &settings).unwrap();
+		assert_eq!(read(&path), settings);
+		fs::remove_dir_all(dir).unwrap();
+	}
+
 	#[test]
 	fn settings_roundtrip_and_clamps_volume() {
 		let dir = std::env::temp_dir().join(format!("eco-settings-{}", rand::random::<u64>()));
-		let path = dir.join("settings.json");
+		let path = dir.join("音楽 設定").join("settings.json");
 		let s = Settings {
 			lang: Some(Lang::Ko),
 			volume: 0.42,
 			shuffle: false,
 			repeat: RepeatMode::One,
 		};
+		save(&path, &Settings::default()).unwrap();
 		save(&path, &s).unwrap();
 		assert_eq!(read(&path), s);
 		fs::write(&path, r#"{"volume": 5.0}"#).unwrap();

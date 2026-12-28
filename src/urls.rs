@@ -226,38 +226,31 @@ pub fn parse_local_path(raw: &str) -> Option<PathBuf> {
 	if trimmed.is_empty() {
 		return None;
 	}
-	if let Some(rest) = trimmed.strip_prefix("file://") {
-		let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-		let decoded = percent_decode(path_part);
-		let p = PathBuf::from(decoded);
-		if p.exists() {
-			return Some(p);
+	let path = if trimmed.starts_with("file://") {
+		let uri = url::Url::parse(trimmed).ok()?;
+		if uri.host_str().is_some() {
+			return None;
 		}
+		uri.to_file_path().ok()?
+	} else if let Ok(rest) = Path::new(trimmed).strip_prefix("~") {
+		std::env::home_dir()?.join(rest)
+	} else {
+		let p = Path::new(trimmed);
+		if !p.is_absolute() && !p.starts_with(".") && !p.starts_with("..") {
+			return None;
+		}
+		p.to_owned()
+	};
+	// Windows: 貼り付けられた UNC やデバイスパスで共有先に接続しない。
+	#[cfg(windows)]
+	if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+		&& !matches!(
+			prefix.kind(),
+			std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+		) {
 		return None;
 	}
-	if let Some(rest) = trimmed.strip_prefix("~/") {
-		let home = std::env::var_os("HOME")?;
-		let p = PathBuf::from(home).join(rest);
-		if p.exists() {
-			return Some(p);
-		}
-		return None;
-	}
-	if trimmed == "~" {
-		let home = std::env::var_os("HOME")?;
-		let p = PathBuf::from(home);
-		if p.exists() {
-			return Some(p);
-		}
-		return None;
-	}
-	if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
-		let p = PathBuf::from(trimmed);
-		if p.exists() {
-			return Some(p);
-		}
-	}
-	None
+	path.exists().then_some(path)
 }
 
 /// 任意の音楽リンク（単曲・再生リスト・アルバム）またはローカルファイル/フォルダを分類・正規化する。
@@ -444,6 +437,27 @@ pub fn is_safe_https_url(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn local_paths_and_file_urls_preserve_unicode_and_reserved_characters() {
+		let dir = std::env::temp_dir().join(format!("eco-{}", rand::random::<u64>()));
+		std::fs::create_dir(&dir).unwrap();
+		let path = dir.join("音楽 + #100%.WAV");
+		std::fs::write(&path, []).unwrap();
+		let uri = url::Url::from_file_path(&path).unwrap();
+		for input in [
+			path.display().to_string(),
+			format!("\"{}\"", path.display()),
+			uri.to_string(),
+		] {
+			assert_eq!(
+				classify_input(&input),
+				Ok(InputKind::LocalPath(path.clone()))
+			);
+		}
+		assert!(parse_local_path("file://example.org/share/test.wav").is_none());
+		std::fs::remove_dir_all(dir).unwrap();
+	}
 
 	#[test]
 	fn canonical_url() {

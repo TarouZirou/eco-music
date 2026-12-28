@@ -1,7 +1,8 @@
-//! `libopus.so.0` の動的ロード（`dlopen`）による省メモリ Opus デコーダ。
+//! `libopus` の動的ロードによる省メモリ Opus デコーダ。
 //!
 //! ビルド時のCライブラリ依存を増やさず、実行時メモリ増加も約 236 KiB RSS に抑える。
 
+use libloading::Library;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -11,44 +12,56 @@ pub const OPUS_CHANNELS: i32 = 2;
 pub const MAX_FRAME_SAMPLES: usize = 5760;
 
 type FnOpusDecoderCreate = unsafe extern "C" fn(i32, i32, *mut i32) -> *mut c_void;
-type FnOpusDecode =
-	unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, i32, i32) -> i32;
+type FnOpusDecode = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, i32, i32) -> i32;
 type FnOpusDecoderDestroy = unsafe extern "C" fn(*mut c_void);
 
 struct OpusLib {
+	_library: Library,
 	create: FnOpusDecoderCreate,
 	decode: FnOpusDecode,
 	destroy: FnOpusDecoderDestroy,
 }
 
-unsafe impl Send for OpusLib {}
-unsafe impl Sync for OpusLib {}
+impl OpusLib {
+	fn open(path: &std::path::Path) -> Option<Self> {
+		// Safety: libopus の公開 C ABI と同じ型で解決し、関数ポインタと一緒に
+		// Library を保持してデコーダより先にアンロードされないようにする。
+		unsafe {
+			let lib = Library::new(path).ok()?;
+			Some(Self {
+				create: *lib.get(b"opus_decoder_create").ok()?,
+				decode: *lib.get(b"opus_decode").ok()?,
+				destroy: *lib.get(b"opus_decoder_destroy").ok()?,
+				_library: lib,
+			})
+		}
+	}
+}
 
 fn load_lib() -> Option<&'static OpusLib> {
 	static LIB: OnceLock<Option<OpusLib>> = OnceLock::new();
 	LIB.get_or_init(|| {
-		for name in [c"libopus.so.0", c"libopus.so"] {
-			let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-			if handle.is_null() {
-				continue;
-			}
-			let create = unsafe { libc::dlsym(handle, c"opus_decoder_create".as_ptr()) };
-			let decode = unsafe { libc::dlsym(handle, c"opus_decode".as_ptr()) };
-			let destroy = unsafe { libc::dlsym(handle, c"opus_decoder_destroy".as_ptr()) };
-			if !create.is_null() && !decode.is_null() && !destroy.is_null() {
-				return Some(OpusLib {
-					create: unsafe { std::mem::transmute::<*mut c_void, FnOpusDecoderCreate>(create) },
-					decode: unsafe { std::mem::transmute::<*mut c_void, FnOpusDecode>(decode) },
-					destroy: unsafe {
-						std::mem::transmute::<*mut c_void, FnOpusDecoderDestroy>(destroy)
-					},
-				});
-			}
-			unsafe {
-				libc::dlclose(handle);
-			}
+		#[cfg(target_os = "linux")]
+		let names = ["libopus.so.0", "libopus.so"];
+		#[cfg(target_os = "macos")]
+		let names = [
+			"/opt/homebrew/lib/libopus.0.dylib",
+			"/usr/local/lib/libopus.0.dylib",
+			"/opt/local/lib/libopus.0.dylib",
+		];
+		#[cfg(unix)]
+		{
+			names.iter().find_map(|name| OpusLib::open(name.as_ref()))
 		}
-		None
+		#[cfg(windows)]
+		{
+			// カレントディレクトリや音源フォルダ内の DLL は検索しない。
+			let exe = std::env::current_exe().ok()?;
+			let dir = exe.parent()?;
+			["opus.dll", "libopus-0.dll", "libopus.dll"]
+				.iter()
+				.find_map(|name| OpusLib::open(&dir.join(name)))
+		}
 	})
 	.as_ref()
 }

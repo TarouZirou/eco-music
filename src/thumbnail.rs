@@ -4,10 +4,10 @@
 //! - JPEGデコードは `zune-jpeg` で行い、表示解像度（最大160x90、約57KiB RGBA）へ縮小してからUIへ渡す。
 //! - 保持するサムネイルは常に再生中の1枚のみ。停止・曲切替時に即時解放する。
 
+use crate::process::{ChildGroup, tool};
 use crate::urls;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zune_core::bytestream::ZCursor;
@@ -76,7 +76,7 @@ pub fn fetch_thumbnail_source(
 }
 
 fn download_https_bytes(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, ThumbnailError> {
-	let mut cmd = Command::new("curl");
+	let mut cmd = tool("curl");
 	cmd
 		.args([
 			"--silent",
@@ -95,11 +95,10 @@ fn download_https_bytes(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Thumb
 		])
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.process_group(0);
+		.stderr(Stdio::null());
 
-	let mut child = cmd.spawn().map_err(|_| ThumbnailError::FetchFailed)?;
-	let stdout_pipe = child.stdout.take().ok_or(ThumbnailError::FetchFailed)?;
+	let mut group = ChildGroup::spawn(&mut cmd).map_err(|_| ThumbnailError::FetchFailed)?;
+	let stdout_pipe = group.child().stdout.take().ok_or(ThumbnailError::FetchFailed)?;
 
 	let reader = std::thread::spawn(move || {
 		let mut buf = Vec::with_capacity(24 * 1024);
@@ -109,33 +108,23 @@ fn download_https_bytes(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Thumb
 	});
 
 	let deadline = Instant::now() + FETCH_TIMEOUT;
-	let pid = child.id() as libc::pid_t;
 	let status = loop {
 		if cancel.load(Ordering::Relaxed) {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = reader.join();
 			return Err(ThumbnailError::Cancelled);
 		}
-		match child.try_wait() {
+		match group.child().try_wait() {
 			Ok(Some(st)) if reader.is_finished() => break st,
 			Ok(Some(_)) | Ok(None) => {}
 			Err(_) => {
-				unsafe {
-					libc::kill(-pid, libc::SIGKILL);
-				}
-				let _ = child.wait();
+				group.terminate(true);
 				let _ = reader.join();
 				return Err(ThumbnailError::FetchFailed);
 			}
 		}
 		if Instant::now() >= deadline {
-			unsafe {
-				libc::kill(-pid, libc::SIGKILL);
-			}
-			let _ = child.wait();
+			group.terminate(true);
 			let _ = reader.join();
 			return Err(ThumbnailError::FetchFailed);
 		}
