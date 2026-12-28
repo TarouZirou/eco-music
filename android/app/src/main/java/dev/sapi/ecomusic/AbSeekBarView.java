@@ -14,7 +14,7 @@ import android.view.View;
 public final class AbSeekBarView extends View {
     public interface Listener {
         void onSeek(long targetMs);
-        void onAbChanged(long startMs, long endMs);
+        void onAbChanged(long startMs, long endMs, boolean committed);
     }
 
     private static final int COL_BG = 0xFF141B16;
@@ -145,7 +145,7 @@ public final class AbSeekBarView extends View {
         float d = getResources().getDisplayMetrics().density;
         float x0 = Math.max(2f, d * 2f);
         float innerW = Math.max(1f, getWidth() - x0 * 2f);
-        float touchSlop = d * 16f;
+        float touchSlop = d * 20f;
         float tx = ev.getX();
 
         switch (ev.getActionMasked()) {
@@ -176,7 +176,7 @@ public final class AbSeekBarView extends View {
                     } else {
                         abStartMs = t;
                     }
-                    if (listener != null) listener.onAbChanged(abStartMs, abEndMs);
+                    if (listener != null) listener.onAbChanged(abStartMs, abEndMs, false);
                 } else if (dragMode == 3) {
                     if (abStartMs >= 0 && t < abStartMs) {
                         abEndMs = abStartMs;
@@ -185,7 +185,7 @@ public final class AbSeekBarView extends View {
                     } else {
                         abEndMs = t;
                     }
-                    if (listener != null) listener.onAbChanged(abStartMs, abEndMs);
+                    if (listener != null) listener.onAbChanged(abStartMs, abEndMs, false);
                 }
                 invalidate();
                 return true;
@@ -198,7 +198,7 @@ public final class AbSeekBarView extends View {
                     positionMs = target;
                     if (listener != null) listener.onSeek(target);
                 } else if (dragMode == 2 || dragMode == 3) {
-                    if (listener != null) listener.onAbChanged(abStartMs, abEndMs);
+                    if (listener != null) listener.onAbChanged(abStartMs, abEndMs, true);
                 }
                 dragMode = 0;
                 invalidate();

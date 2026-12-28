@@ -5,10 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
@@ -28,24 +25,16 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.session.MediaController;
 import androidx.media3.session.SessionCommand;
+import androidx.media3.session.SessionResult;
 import androidx.media3.session.SessionToken;
 import com.google.common.util.concurrent.ListenableFuture;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.regex.Pattern;
-import okhttp3.Request;
-import okhttp3.Response;
-import org.json.JSONArray;
-import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final int MAX_THUMB_BYTES = 512 * 1024;
     private static final int REQ_OPEN_FILE = 101;
     private static final int REQ_OPEN_FOLDER = 102;
 
@@ -61,10 +50,12 @@ public final class MainActivity extends Activity {
     }
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final ExecutorService thumbWorker = Executors.newSingleThreadExecutor();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private ListenableFuture<MediaController> future;
     private MediaController controller;
+
+    private BookmarkStore store;
+    private ThumbnailLoader thumbnailLoader;
 
     private I18n.Lang lang = I18n.Lang.JA;
     private TextView headerCountView, statusView, nowView, clockView, volPctView, searchMetaView;
@@ -95,8 +86,8 @@ public final class MainActivity extends Activity {
     private int repeatMode = REP_OFF;
     private float volume = 0.70f;
     private float preMuteVolume = 0.70f;
-    private long abStartMs = -1;
-    private long abEndMs = -1;
+    private long abStartMs = -1L;
+    private long abEndMs = -1L;
     private String lastMediaId = null;
 
     private boolean searchCaseSensitive = false;
@@ -104,25 +95,19 @@ public final class MainActivity extends Activity {
     private boolean suppressUrlWatcher = false;
     private boolean suppressLangSelect = false;
 
-    private JSONArray bookmarks;
-    private SharedPreferences prefs;
     private String loadedUrl = "", loadedTitle = "";
-    private String currentThumbUrl = null;
-    private Future<?> thumbTask = null;
-    private int thumbGeneration = 0;
-
     private StatusKind statusKind = StatusKind.READY;
     private String statusRaw = "";
 
     private final Runnable progressTick = new Runnable() {
         @Override public void run() {
             if (controller != null && controller.getMediaItemCount() > 0) {
-                long pos = Math.max(0, controller.getCurrentPosition());
-                long dur = Math.max(0, controller.getDuration());
+                long pos = Math.max(0L, controller.getCurrentPosition());
+                long dur = Math.max(0L, controller.getDuration());
                 seekBar.setProgress(pos, dur);
                 clockView.setText(fmtClock(seekBar.getDisplayPositionMs()) + " / " + fmtClock(dur));
                 if (controller.isPlaying()) {
-                    uiHandler.postDelayed(this, 400);
+                    uiHandler.postDelayed(this, 250L);
                 }
             }
         }
@@ -137,20 +122,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        prefs = getSharedPreferences("eco", MODE_PRIVATE);
-        I18n.Lang savedLang = I18n.Lang.fromCode(prefs.getString("lang", null));
-        lang = savedLang != null ? savedLang : I18n.Lang.detectSystem();
-        shuffleOn = prefs.getBoolean("shuffle", true);
-        repeatMode = prefs.getInt("repeat_mode", prefs.getBoolean("repeat", false) ? REP_ALL : REP_OFF);
-        volume = Math.max(0f, Math.min(1f, prefs.getFloat("volume", 0.70f)));
+        store = new BookmarkStore(this);
+        lang = store.loadLanguage();
+        shuffleOn = store.loadShuffle();
+        repeatMode = store.loadRepeatMode(REP_OFF, REP_ALL);
+        volume = store.loadVolume();
         preMuteVolume = volume > 0.01f ? volume : 0.70f;
-        try { bookmarks = new JSONArray(prefs.getString("playlists", "[]")); }
-        catch (Exception e) { bookmarks = new JSONArray(); }
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF111A17);
-        root.setPadding(dp(12), dp(10), dp(12), dp(8));
+        LinearLayout root = buildLayout();
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -159,8 +138,34 @@ public final class MainActivity extends Activity {
                 return insets;
             });
         }
+        thumbnailLoader = new ThumbnailLoader(thumbnailView, uiHandler);
 
-        // 1. Header bar (Title + track count + 9-language switcher)
+        applyLanguage();
+        acceptShare(getIntent());
+        if (Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+    }
+
+    private LinearLayout buildLayout() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF111A17);
+        root.setPadding(dp(12), dp(10), dp(12), dp(8));
+
+        buildHeaderRow(root);
+        buildSourceControls(root);
+        buildSearchRow(root);
+        buildTrackList(root);
+        buildTransportRow(root);
+        buildVolumeRow(root);
+        buildNowPlayingCard(root);
+        buildStatusBar(root);
+        return root;
+    }
+
+    private void buildHeaderRow(LinearLayout root) {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -200,36 +205,36 @@ public final class MainActivity extends Activity {
                 I18n.Lang picked = I18n.Lang.values()[pos];
                 if (picked != lang) {
                     lang = picked;
-                    prefs.edit().putString("lang", lang.name()).apply();
+                    store.saveLanguage(lang);
                     applyLanguage();
                 }
             }
         });
         header.addView(langSpinner);
+    }
 
-        // 2. Bookmarks spinner
+    private void buildSourceControls(LinearLayout root) {
         savedView = new Spinner(this);
         root.addView(savedView);
         savedView.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onNothingSelected(AdapterView<?> p) { }
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 if (pos > 0) {
-                    JSONObject row = bookmarks.optJSONObject(pos - 1);
-                    if (row != null) {
-                        setUrlQuietly(row.optString("url"));
+                    String url = store.urlAt(pos - 1);
+                    if (url != null) {
+                        setUrlQuietly(url);
                         loadWithAutoplay(false);
                     }
                 }
             }
         });
 
-        // 3. URL / Set-expression input (auto-plays on paste!)
         urlInput = new EditText(this);
         urlInput.setSingleLine(true);
         urlInput.setTextSize(13);
         urlInput.setTextColor(0xFFE2F2E6);
         urlInput.setHintTextColor(0xFF7B9488);
-        setUrlQuietly(prefs.getString("last_url", ""));
+        setUrlQuietly(store.loadLastUrl());
         urlInput.addTextChangedListener(new TextWatcher() {
             private int beforeLen = 0;
             @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) { beforeLen = s.length(); }
@@ -249,14 +254,14 @@ public final class MainActivity extends Activity {
         });
         root.addView(urlInput);
 
-        // 4. Action row: Load / Local / Save / Delete
         LinearLayout actions = row(root);
         loadButton = button(actions, "", () -> loadWithAutoplay(false));
         localButton = button(actions, "", this::openLocalPicker);
         saveButton = button(actions, "", this::saveBookmark);
         removeButton = button(actions, "", this::removeBookmark);
+    }
 
-        // 5. PCRE Regex search row
+    private void buildSearchRow(LinearLayout root) {
         LinearLayout searchRow = row(root);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
         searchInput = new EditText(this);
@@ -291,8 +296,9 @@ public final class MainActivity extends Activity {
         searchMetaView.setPadding(dp(4), 0, dp(2), 0);
         searchMetaView.setText("PCRE");
         searchRow.addView(searchMetaView);
+    }
 
-        // 6. Track ListView (100-item incremental + continuous bottom-scroll chaining)
+    private void buildTrackList(LinearLayout root) {
         list = new ListView(this);
         list.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
         listAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, displayTitles);
@@ -317,8 +323,9 @@ public final class MainActivity extends Activity {
                 }
             }
         });
+    }
 
-        // 7. Transport symbol buttons row (Play, Prev, Play/Pause, Next, Stop, Shuffle, Repeat)
+    private void buildTransportRow(LinearLayout root) {
         LinearLayout transport = row(root);
         transport.setPadding(0, dp(4), 0, dp(4));
         playBtn = iconBtn(transport, IconButtonView.Icon.PLAY, () -> play(-1));
@@ -329,14 +336,15 @@ public final class MainActivity extends Activity {
         stopBtn = iconBtn(transport, IconButtonView.Icon.STOP, this::stopPlayback);
         shuffleBtn = iconBtn(transport, IconButtonView.Icon.SHUFFLE, () -> {
             shuffleOn = !shuffleOn;
-            prefs.edit().putBoolean("shuffle", shuffleOn).apply();
+            store.saveShuffle(shuffleOn);
             shuffleBtn.setActive(shuffleOn);
         });
         shuffleBtn.setActive(shuffleOn);
         repeatBtn = iconBtn(transport, IconButtonView.Icon.REPEAT, this::cycleRepeatMode);
         updateRepeatButtonUi();
+    }
 
-        // 8. Volume row (Mute symbol + slider + %)
+    private void buildVolumeRow(LinearLayout root) {
         LinearLayout volRow = row(root);
         volRow.setGravity(Gravity.CENTER_VERTICAL);
         muteBtn = new IconButtonView(this, volume <= 0.001f ? IconButtonView.Icon.VOL_MUTE : IconButtonView.Icon.VOL_HIGH);
@@ -352,7 +360,7 @@ public final class MainActivity extends Activity {
                 volume = progress / 100f;
                 if (volume > 0.01f) preMuteVolume = volume;
                 applyVolumeUiAndPlayer();
-                prefs.edit().putFloat("volume", volume).apply();
+                store.saveVolume(volume);
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) { }
@@ -366,8 +374,9 @@ public final class MainActivity extends Activity {
         volPctView.setPadding(dp(4), 0, 0, 0);
         volRow.addView(volPctView);
         applyVolumeUiAndPlayer();
+    }
 
-        // 9. Now Playing LCD card (Thumbnail + Title + Clock/A-B chips + AbSeekBarView)
+    private void buildNowPlayingCard(LinearLayout root) {
         LinearLayout lcdCard = new LinearLayout(this);
         lcdCard.setOrientation(LinearLayout.HORIZONTAL);
         lcdCard.setGravity(Gravity.CENTER_VERTICAL);
@@ -415,17 +424,18 @@ public final class MainActivity extends Activity {
             @Override public void onSeek(long targetMs) {
                 if (controller != null) controller.seekTo(targetMs);
             }
-            @Override public void onAbChanged(long startMs, long endMs) {
+            @Override public void onAbChanged(long startMs, long endMs, boolean committed) {
                 abStartMs = startMs;
                 abEndMs = endMs;
-                onAbRangeUpdated();
+                onAbRangeUpdated(committed);
             }
         });
-        LinearLayout.LayoutParams sbParams = new LinearLayout.LayoutParams(-1, dp(22));
+        LinearLayout.LayoutParams sbParams = new LinearLayout.LayoutParams(-1, dp(30));
         sbParams.topMargin = dp(4);
         lcdCol.addView(seekBar, sbParams);
+    }
 
-        // 10. Status bar
+    private void buildStatusBar(LinearLayout root) {
         statusView = new TextView(this);
         statusView.setTextSize(11);
         statusView.setTextColor(0xFF98B0A4);
@@ -433,12 +443,6 @@ public final class MainActivity extends Activity {
         statusView.setEllipsize(TextUtils.TruncateAt.END);
         statusView.setPadding(dp(2), dp(4), dp(2), 0);
         root.addView(statusView);
-
-        applyLanguage();
-        acceptShare(getIntent());
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
-        }
     }
 
     @Override protected void onStart() {
@@ -453,6 +457,7 @@ public final class MainActivity extends Activity {
                 controller.setVolume(volume);
                 applyPlayerRepeatMode();
                 playBtn.setEnabled(!tracks.isEmpty());
+                restoreAbLoopFromService();
                 renderPlayer();
             } catch (Exception e) {
                 setStatus(StatusKind.RAW, tr().errService);
@@ -467,15 +472,14 @@ public final class MainActivity extends Activity {
         future = null;
         controller = null;
         playBtn.setEnabled(false);
-        clearThumbnail();
+        thumbnailLoader.clear();
         super.onStop();
     }
 
     @Override protected void onDestroy() {
         uiHandler.removeCallbacksAndMessages(null);
-        clearThumbnail();
+        if (thumbnailLoader != null) thumbnailLoader.release();
         worker.shutdownNow();
-        thumbWorker.shutdownNow();
         super.onDestroy();
     }
 
@@ -614,7 +618,7 @@ public final class MainActivity extends Activity {
         loadButton.setEnabled(false);
         setStatus(StatusKind.LOADING, "");
         final int token = ++loadGeneration;
-        prefs.edit().putString("last_url", expr.canonical()).apply();
+        store.saveLastUrl(expr.canonical());
 
         worker.submit(() -> {
             try {
@@ -701,36 +705,27 @@ public final class MainActivity extends Activity {
     }
 
     private void rebuildFilter() {
-        filteredIndices.clear();
-        displayTitles.clear();
-        searchError = null;
         String q = searchInput == null ? "" : searchInput.getText().toString().trim();
+        TrackFilter.Result res = TrackFilter.apply(tracks, q, searchCaseSensitive);
+        filteredIndices.clear();
+        filteredIndices.addAll(res.indices);
+        displayTitles.clear();
+        displayTitles.addAll(res.titles);
+        searchError = res.error;
         clearSearchButton.setVisibility(q.isEmpty() ? View.GONE : View.VISIBLE);
+
         if (q.isEmpty()) {
-            for (Extractor.Track t : tracks) displayTitles.add(t.title);
             searchMetaView.setText("PCRE");
             searchMetaView.setTextColor(0xFF98B0A4);
             moreSearchButton.setVisibility(View.GONE);
+        } else if (res.hasError()) {
+            searchMetaView.setText("ERR");
+            searchMetaView.setTextColor(0xFFEE4444);
+            moreSearchButton.setVisibility(View.GONE);
         } else {
-            try {
-                int flags = Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS;
-                if (!searchCaseSensitive) flags |= Pattern.CASE_INSENSITIVE;
-                Pattern p = Pattern.compile(q, flags);
-                for (int i = 0; i < tracks.size(); i++) {
-                    if (p.matcher(tracks.get(i).title).find()) {
-                        filteredIndices.add(i);
-                        displayTitles.add(tracks.get(i).title);
-                    }
-                }
-                searchMetaView.setText(filteredIndices.size() + "/" + tracks.size());
-                searchMetaView.setTextColor(0xFF98B0A4);
-                moreSearchButton.setVisibility(nextCursor != null && !loadingMore ? View.VISIBLE : View.GONE);
-            } catch (Exception e) {
-                searchError = e.getMessage();
-                searchMetaView.setText("ERR");
-                searchMetaView.setTextColor(0xFFEE4444);
-                moreSearchButton.setVisibility(View.GONE);
-            }
+            searchMetaView.setText(filteredIndices.size() + "/" + tracks.size());
+            searchMetaView.setTextColor(0xFF98B0A4);
+            moreSearchButton.setVisibility(nextCursor != null && !loadingMore ? View.VISIBLE : View.GONE);
         }
         listAdapter.notifyDataSetChanged();
     }
@@ -790,7 +785,7 @@ public final class MainActivity extends Activity {
         controller.pause();
         controller.stop();
         controller.clearMediaItems();
-        clearThumbnail();
+        thumbnailLoader.clear();
         seekBar.setProgress(0, 0);
         clockView.setText("0:00 / 0:00");
         nowView.setText(tr().nowPlaceholder);
@@ -799,7 +794,19 @@ public final class MainActivity extends Activity {
 
     private void cycleRepeatMode() {
         repeatMode = (repeatMode + 1) % 4;
-        prefs.edit().putInt("repeat_mode", repeatMode).apply();
+        store.saveRepeatMode(repeatMode);
+        if (repeatMode == REP_AB && controller != null && controller.getDuration() > 500L) {
+            long dur = controller.getDuration();
+            if (abStartMs < 0L && abEndMs < 0L) {
+                abStartMs = 0L;
+                abEndMs = dur;
+            } else if (abStartMs >= 0L && abEndMs < 0L) {
+                abEndMs = dur;
+            } else if (abStartMs < 0L && abEndMs > 200L) {
+                abStartMs = 0L;
+            }
+            renderAbUi();
+        }
         updateRepeatButtonUi();
         applyPlayerRepeatMode();
         syncAbLoopToService();
@@ -834,62 +841,91 @@ public final class MainActivity extends Activity {
     }
 
     private void setAbPointAtCurrent(boolean isStart) {
-        if (controller == null || controller.getDuration() <= 500) return;
+        if (controller == null || controller.getDuration() <= 500L) return;
         long dur = controller.getDuration();
-        long pos = Math.max(0, Math.min(dur, controller.getCurrentPosition()));
+        long pos = Math.max(0L, Math.min(dur, controller.getCurrentPosition()));
         if (isStart) {
-            if (abEndMs >= 0 && pos >= abEndMs) {
+            if (abEndMs >= 0L && pos >= abEndMs) {
                 abStartMs = abEndMs;
-                abEndMs = Math.min(dur, Math.max(pos, abEndMs + 500));
+                abEndMs = Math.min(dur, Math.max(pos, abEndMs + 500L));
             } else {
                 abStartMs = pos;
             }
         } else {
-            if (abStartMs >= 0 && pos <= abStartMs) {
-                abEndMs = Math.min(dur, Math.max(abStartMs, pos + 500));
-                abStartMs = Math.max(0, Math.min(pos, abStartMs - 500));
+            if (abStartMs < 0L && pos > 200L) {
+                abStartMs = 0L;
+                abEndMs = pos;
+            } else if (abStartMs >= 0L && pos <= abStartMs) {
+                abEndMs = Math.min(dur, Math.max(abStartMs, pos + 500L));
+                abStartMs = Math.max(0L, Math.min(pos, abStartMs - 500L));
             } else {
                 abEndMs = pos;
             }
         }
-        onAbRangeUpdated();
+        onAbRangeUpdated(true);
     }
 
-    private void onAbRangeUpdated() {
+    private void renderAbUi() {
         seekBar.setAbRange(abStartMs, abEndMs);
-        chipA.setText(abStartMs >= 0 ? ("A " + fmtClock(abStartMs)) : "A");
-        chipB.setText(abEndMs >= 0 ? ("B " + fmtClock(abEndMs)) : "B");
-        chipClearAb.setVisibility((abStartMs >= 0 || abEndMs >= 0) ? View.VISIBLE : View.GONE);
-        if (abStartMs >= 0 && abEndMs > abStartMs + 200 && repeatMode != REP_AB) {
+        chipA.setText(abStartMs >= 0L ? ("A " + fmtClock(abStartMs)) : "A");
+        chipB.setText(abEndMs >= 0L ? ("B " + fmtClock(abEndMs)) : "B");
+        chipClearAb.setVisibility((abStartMs >= 0L || abEndMs >= 0L) ? View.VISIBLE : View.GONE);
+    }
+
+    private void onAbRangeUpdated(boolean commitToService) {
+        renderAbUi();
+        if (abStartMs >= 0L && abEndMs > abStartMs + 200L && repeatMode != REP_AB) {
             repeatMode = REP_AB;
-            prefs.edit().putInt("repeat_mode", repeatMode).apply();
+            store.saveRepeatMode(repeatMode);
             updateRepeatButtonUi();
             applyPlayerRepeatMode();
         }
-        syncAbLoopToService();
+        if (commitToService) {
+            syncAbLoopToService();
+        }
     }
 
     private void clearAbLoop() {
-        abStartMs = -1;
-        abEndMs = -1;
-        seekBar.setAbRange(-1, -1);
-        chipA.setText("A");
-        chipB.setText("B");
-        chipClearAb.setVisibility(View.GONE);
+        abStartMs = -1L;
+        abEndMs = -1L;
+        renderAbUi();
         syncAbLoopToService();
     }
 
     private void syncAbLoopToService() {
         if (controller == null) return;
         Bundle args = new Bundle();
-        if (repeatMode == REP_AB && abStartMs >= 0 && abEndMs > abStartMs + 200) {
+        if (repeatMode == REP_AB && abStartMs >= 0L && abEndMs > abStartMs + 200L) {
             args.putLong(PlaybackService.EXTRA_AB_START_MS, abStartMs);
             args.putLong(PlaybackService.EXTRA_AB_END_MS, abEndMs);
         } else {
-            args.putLong(PlaybackService.EXTRA_AB_START_MS, -1);
-            args.putLong(PlaybackService.EXTRA_AB_END_MS, -1);
+            args.putLong(PlaybackService.EXTRA_AB_START_MS, -1L);
+            args.putLong(PlaybackService.EXTRA_AB_END_MS, -1L);
         }
         controller.sendCustomCommand(new SessionCommand(PlaybackService.ACTION_SET_AB_LOOP, Bundle.EMPTY), args);
+    }
+
+    private void restoreAbLoopFromService() {
+        if (controller == null) return;
+        ListenableFuture<SessionResult> req = controller.sendCustomCommand(
+            new SessionCommand(PlaybackService.ACTION_GET_AB_LOOP, Bundle.EMPTY), Bundle.EMPTY);
+        req.addListener(() -> {
+            if (isDestroyed()) return;
+            try {
+                SessionResult res = req.get();
+                if (res != null && res.extras != null) {
+                    long a = res.extras.getLong(PlaybackService.EXTRA_AB_START_MS, -1L);
+                    long b = res.extras.getLong(PlaybackService.EXTRA_AB_END_MS, -1L);
+                    if (a >= 0L && b > a + 200L) {
+                        abStartMs = a;
+                        abEndMs = b;
+                        repeatMode = REP_AB;
+                        updateRepeatButtonUi();
+                        renderAbUi();
+                    }
+                }
+            } catch (Exception ignored) { }
+        }, this::runOnUiThread);
     }
 
     private void toggleMute() {
@@ -901,7 +937,7 @@ public final class MainActivity extends Activity {
         }
         volumeBar.setProgress(Math.round(volume * 100f));
         applyVolumeUiAndPlayer();
-        prefs.edit().putFloat("volume", volume).apply();
+        store.saveVolume(volume);
     }
 
     private void applyVolumeUiAndPlayer() {
@@ -928,10 +964,12 @@ public final class MainActivity extends Activity {
 
         MediaItem current = controller.getCurrentMediaItem();
         String curId = current != null ? current.mediaId : null;
-        if (curId != null && !curId.equals(lastMediaId)) {
+        if (curId != null) {
+            if (lastMediaId != null && !curId.equals(lastMediaId)) {
+                clearAbLoop();
+            }
             lastMediaId = curId;
-            clearAbLoop();
-        } else if (curId == null) {
+        } else {
             lastMediaId = null;
         }
 
@@ -941,19 +979,18 @@ public final class MainActivity extends Activity {
             if (thumb == null) {
                 try { thumb = Urls.thumbnail(Urls.videoId(current.mediaId)); } catch (Exception ignored) { }
             }
-            if (thumb != null && Urls.isSafeHttpsUrl(thumb)) requestThumbnail(thumb);
-            else clearThumbnail();
+            thumbnailLoader.load(thumb);
         } else {
-            clearThumbnail();
+            thumbnailLoader.clear();
         }
 
         uiHandler.removeCallbacks(progressTick);
         if (hasItems) {
-            long pos = Math.max(0, controller.getCurrentPosition());
-            long dur = Math.max(0, controller.getDuration());
+            long pos = Math.max(0L, controller.getCurrentPosition());
+            long dur = Math.max(0L, controller.getDuration());
             seekBar.setProgress(pos, dur);
             clockView.setText(fmtClock(pos) + " / " + fmtClock(dur));
-            if (controller.isPlaying()) uiHandler.postDelayed(progressTick, 400);
+            if (controller.isPlaying()) uiHandler.postDelayed(progressTick, 250L);
         }
 
         if (controller.getPlayerError() != null) {
@@ -963,69 +1000,8 @@ public final class MainActivity extends Activity {
         else if (hasItems) setStatus(StatusKind.PAUSED, "");
     }
 
-    private void clearThumbnail() {
-        thumbGeneration++;
-        currentThumbUrl = null;
-        if (thumbTask != null) { thumbTask.cancel(true); thumbTask = null; }
-        if (thumbnailView != null) {
-            thumbnailView.setImageDrawable(null);
-            thumbnailView.setVisibility(View.GONE);
-        }
-    }
-
-    private void requestThumbnail(final String thumbUrl) {
-        if (thumbUrl.equals(currentThumbUrl)) return;
-        if (thumbTask != null) thumbTask.cancel(true);
-        currentThumbUrl = thumbUrl;
-        final int token = ++thumbGeneration;
-        thumbTask = thumbWorker.submit(() -> {
-            Bitmap decoded = fetchThumbnailBitmap(thumbUrl);
-            runOnUiThread(() -> {
-                if (isDestroyed() || token != thumbGeneration || !thumbUrl.equals(currentThumbUrl)) {
-                    if (decoded != null) decoded.recycle();
-                    return;
-                }
-                if (decoded != null) {
-                    thumbnailView.setImageBitmap(decoded);
-                    thumbnailView.setVisibility(View.VISIBLE);
-                } else {
-                    thumbnailView.setImageDrawable(null);
-                    thumbnailView.setVisibility(View.GONE);
-                }
-            });
-        });
-    }
-
-    private static Bitmap fetchThumbnailBitmap(String thumbUrl) {
-        Request req = new Request.Builder().url(thumbUrl).build();
-        try (Response res = EcoApp.httpClient().newCall(req).execute()) {
-            if (!res.isSuccessful() || res.body() == null) return null;
-            try (InputStream in = res.body().byteStream()) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream(16 * 1024);
-                byte[] buf = new byte[4096];
-                int total = 0, n;
-                while ((n = in.read(buf)) != -1) {
-                    total += n;
-                    if (total > MAX_THUMB_BYTES) return null;
-                    out.write(buf, 0, n);
-                }
-                byte[] bytes = out.toByteArray();
-                BitmapFactory.Options opts = new BitmapFactory.Options();
-                opts.inPreferredConfig = Bitmap.Config.RGB_565;
-                return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
-            }
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
     private void refreshBookmarks() {
-        List<String> names = new ArrayList<>();
-        names.add(tr().selectBookmark);
-        for (int i = 0; i < bookmarks.length(); i++) {
-            JSONObject obj = bookmarks.optJSONObject(i);
-            if (obj != null) names.add(obj.optString("title"));
-        }
+        List<String> names = store.bookmarkTitles(tr().selectBookmark);
         ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         savedView.setAdapter(adapter);
@@ -1038,19 +1014,11 @@ public final class MainActivity extends Activity {
                 setStatus(StatusKind.RAW, tr().errLoadFirst);
                 return;
             }
-            JSONArray fresh = new JSONArray();
-            for (int i = 0; i < bookmarks.length(); i++) {
-                if (!loadedUrl.equals(bookmarks.getJSONObject(i).getString("url"))) {
-                    fresh.put(bookmarks.getJSONObject(i));
-                }
-            }
-            if (fresh.length() >= 200) {
+            if (!store.saveBookmark(loadedTitle, loadedUrl)) {
                 setStatus(StatusKind.RAW, tr().errMaxBookmarks);
                 return;
             }
-            fresh.put(new JSONObject().put("title", loadedTitle).put("url", loadedUrl));
-            bookmarks = fresh;
-            persistBookmarks();
+            refreshBookmarks();
             setStatus(StatusKind.SAVED, "");
         } catch (Exception e) {
             setStatus(StatusKind.RAW, tr().errInvalidInput);
@@ -1059,19 +1027,14 @@ public final class MainActivity extends Activity {
 
     private void removeBookmark() {
         int index = savedView.getSelectedItemPosition() - 1;
-        if (index < 0) return;
-        bookmarks.remove(index);
-        persistBookmarks();
-    }
-
-    private void persistBookmarks() {
-        prefs.edit().putString("playlists", bookmarks.toString()).apply();
-        refreshBookmarks();
+        if (store.removeBookmark(index)) {
+            refreshBookmarks();
+        }
     }
 
     private static String fmtClock(long ms) {
-        long s = Math.max(0, ms) / 1000;
-        return (s / 60) + ":" + String.format(Locale.ROOT, "%02d", s % 60);
+        long s = Math.max(0L, ms) / 1000L;
+        return (s / 60L) + ":" + String.format(Locale.ROOT, "%02d", s % 60L);
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }

@@ -10,7 +10,6 @@ import android.provider.OpenableColumns;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLDecoder;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -21,12 +20,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import okhttp3.Request;
-import okhttp3.Response;
-import org.json.JSONArray;
-import org.json.JSONObject;
 import org.schabi.newpipe.extractor.InfoItem;
 import org.schabi.newpipe.extractor.Page;
 import org.schabi.newpipe.extractor.ServiceList;
@@ -34,17 +27,13 @@ import org.schabi.newpipe.extractor.StreamingService;
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo;
 import org.schabi.newpipe.extractor.search.SearchInfo;
 import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.AudioTrackType;
 import org.schabi.newpipe.extractor.stream.DeliveryMethod;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
 import org.schabi.newpipe.extractor.stream.StreamInfoItem;
 
 public final class Extractor {
     public static final int PAGE_SIZE = 100;
-    private static final String SPOTIFY_PATHFINDER_URL = "https://api-partner.spotify.com/pathfinder/v2/query";
-    private static final String SPOTIFY_FETCH_PLAYLIST_HASH =
-        "73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d";
-    private static final String BROWSER_UA =
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     public static final class Track {
         public final String title;
@@ -70,7 +59,8 @@ public final class Extractor {
         public static Track fromSearch(String artist, String songTitle, String display, int durSecs, String thumb) {
             String a = artist == null ? "" : artist.trim();
             String t = songTitle == null ? "" : songTitle.trim();
-            String uri = "eco-search://track?a=" + enc(a) + "&t=" + enc(t) + "&d=" + Math.max(0, durSecs);
+            String uri = "eco-search://track?a=" + ExternalSources.enc(a)
+                + "&t=" + ExternalSources.enc(t) + "&d=" + Math.max(0, durSecs);
             return new Track(display, uri, a, t, durSecs, thumb);
         }
 
@@ -233,26 +223,8 @@ public final class Extractor {
                     ? PageCursor.forYoutube(cursor.sourceUrl, nextPage, overflow) : null;
                 return new LoadedPage(page, next, -1);
             }
-            case SPOTIFY_PLAYLIST: {
-                String token = cursor.spotifyToken;
-                SpotifyPage sp;
-                try {
-                    sp = fetchSpotifyPlaylistPage(cursor.spotifyId, token, cursor.spotifyNextOffset, PAGE_SIZE);
-                } catch (Exception firstErr) {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                    String html = fetchPublicHtml("https://open.spotify.com/embed/playlist/" + cursor.spotifyId);
-                    JSONObject nextData = extractSpotifyNextData(html);
-                    String refreshed = optPointerString(nextData, "props", "pageProps", "state", "settings", "session", "accessToken");
-                    if (refreshed == null || refreshed.isEmpty()) throw firstErr;
-                    token = refreshed;
-                    sp = fetchSpotifyPlaylistPage(cursor.spotifyId, token, cursor.spotifyNextOffset, PAGE_SIZE);
-                }
-                int total = sp.totalCount >= 0 ? sp.totalCount : cursor.totalHint;
-                int advanced = cursor.spotifyNextOffset + sp.rawLen;
-                boolean hasMore = sp.rawLen > 0 && (total < 0 || advanced < total);
-                PageCursor next = hasMore ? PageCursor.forSpotify(cursor.spotifyId, token, advanced, total) : null;
-                return new LoadedPage(sp.tracks, next, total);
-            }
+            case SPOTIFY_PLAYLIST:
+                return ExternalSources.loadNextSpotifyPage(cursor);
             default:
                 return new LoadedPage(Collections.emptyList(), null, -1);
         }
@@ -331,10 +303,10 @@ public final class Extractor {
             case SPOTIFY_TRACK:
             case SPOTIFY_ALBUM:
             case SPOTIFY_PLAYLIST:
-                return loadSpotify(input);
+                return ExternalSources.loadSpotify(input);
             case APPLE_MUSIC_TRACK:
             case APPLE_MUSIC_COLLECTION:
-                return loadAppleMusic(input);
+                return ExternalSources.loadAppleMusic(input);
             case REMOTE_AUDIO:
                 return loadRemote(input);
             case LOCAL_URI:
@@ -344,7 +316,7 @@ public final class Extractor {
         }
     }
 
-    private static LoadedSource buildBufferedSource(String title, String canonical, List<Track> all, boolean isSingle) {
+    static LoadedSource buildBufferedSource(String title, String canonical, List<Track> all, boolean isSingle) {
         int total = all.size();
         if (total <= PAGE_SIZE) {
             return new LoadedSource(title, canonical, all, isSingle, null, total);
@@ -352,245 +324,6 @@ public final class Extractor {
         List<Track> first = new ArrayList<>(all.subList(0, PAGE_SIZE));
         List<Track> rem = new ArrayList<>(all.subList(PAGE_SIZE, total));
         return new LoadedSource(title, canonical, first, isSingle, PageCursor.forBuffered(rem, total), total);
-    }
-
-    // ---- Spotify (Public Embed + Unlimited Pathfinder Playlist Pagination) ----
-
-    private static final class SpotifyPage {
-        final String title;
-        final List<Track> tracks;
-        final int rawLen;
-        final int totalCount;
-        SpotifyPage(String title, List<Track> tracks, int rawLen, int totalCount) {
-            this.title = title; this.tracks = tracks; this.rawLen = rawLen; this.totalCount = totalCount;
-        }
-    }
-
-    private static LoadedSource loadSpotify(Urls.ParsedInput input) throws Exception {
-        String k = input.kind == Urls.InputKind.SPOTIFY_TRACK ? "track"
-            : (input.kind == Urls.InputKind.SPOTIFY_ALBUM ? "album" : "playlist");
-        String html = fetchPublicHtml("https://open.spotify.com/embed/" + k + "/" + input.id);
-        JSONObject root = extractSpotifyNextData(html);
-
-        if (input.kind == Urls.InputKind.SPOTIFY_PLAYLIST) {
-            String token = optPointerString(root, "props", "pageProps", "state", "settings", "session", "accessToken");
-            if (token != null && !token.isEmpty()) {
-                try {
-                    SpotifyPage sp = fetchSpotifyPlaylistPage(input.id, token, 0, PAGE_SIZE);
-                    if (!sp.tracks.isEmpty()) {
-                        boolean hasMore = sp.rawLen > 0 && (sp.totalCount < 0 || sp.rawLen < sp.totalCount);
-                        PageCursor next = hasMore ? PageCursor.forSpotify(input.id, token, sp.rawLen, sp.totalCount) : null;
-                        String title = sp.title != null && !sp.title.isEmpty() ? sp.title : "Spotify Playlist";
-                        return new LoadedSource(title, input.canonical, sp.tracks, false, next, sp.totalCount);
-                    }
-                } catch (Exception ignored) {
-                    // Fallback to embed trackList below
-                }
-            }
-        }
-
-        JSONObject entity = optPointerObj(root, "props", "pageProps", "state", "data", "entity");
-        if (entity == null) throw new IOException("Spotify metadata unavailable");
-        String title = entity.optString("name", "Spotify");
-        if (title.isEmpty()) title = "Spotify";
-        String cover = null;
-        JSONArray sources = optPointerArr(entity, "coverArt", "sources");
-        if (sources == null) sources = optPointerArr(entity, "visualIdentity", "image");
-        if (sources != null && sources.length() > 0) {
-            String u = sources.optJSONObject(0) != null ? sources.optJSONObject(0).optString("url", "") : "";
-            if (Urls.isSafeHttpsUrl(u)) cover = u;
-        }
-
-        List<Track> tracks = new ArrayList<>();
-        JSONArray trackList = entity.optJSONArray("trackList");
-        if (trackList != null && trackList.length() > 0) {
-            for (int i = 0; i < trackList.length(); i++) {
-                JSONObject item = trackList.optJSONObject(i);
-                if (item == null) continue;
-                String tName = item.optString("title", "").trim();
-                if (tName.isEmpty() || isUnavailableTitle(tName)) continue;
-                String artist = item.optString("subtitle", "").trim();
-                int dur = (int) ((item.optLong("duration", 0) + 500) / 1000);
-                String display = artist.isEmpty() ? tName : (artist + " - " + tName);
-                tracks.add(Track.fromSearch(artist, tName, display, dur, cover));
-            }
-        } else {
-            StringBuilder artists = new StringBuilder();
-            JSONArray aArr = entity.optJSONArray("artists");
-            if (aArr != null) {
-                for (int i = 0; i < aArr.length(); i++) {
-                    JSONObject a = aArr.optJSONObject(i);
-                    String n = a != null ? a.optString("name", "").trim() : "";
-                    if (!n.isEmpty()) {
-                        if (artists.length() > 0) artists.append(", ");
-                        artists.append(n);
-                    }
-                }
-            }
-            int dur = (int) ((entity.optLong("duration", 0) + 500) / 1000);
-            String artist = artists.toString();
-            String display = artist.isEmpty() ? title : (artist + " - " + title);
-            tracks.add(Track.fromSearch(artist, title, display, dur, cover));
-        }
-        if (tracks.isEmpty()) throw new IOException("No Spotify tracks found");
-        return buildBufferedSource(title, input.canonical, tracks, input.isSingleTrack());
-    }
-
-    private static SpotifyPage fetchSpotifyPlaylistPage(String playlistId, String token, int offset, int limit) throws Exception {
-        JSONObject variables = new JSONObject()
-            .put("uri", "spotify:playlist:" + playlistId)
-            .put("offset", offset)
-            .put("limit", limit)
-            .put("enableWatchFeedEntrypoint", false);
-        JSONObject extensions = new JSONObject().put("persistedQuery",
-            new JSONObject().put("version", 1).put("sha256Hash", SPOTIFY_FETCH_PLAYLIST_HASH));
-        String url = SPOTIFY_PATHFINDER_URL
-            + "?operationName=fetchPlaylist"
-            + "&variables=" + enc(variables.toString())
-            + "&extensions=" + enc(extensions.toString());
-
-        Request req = new Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer " + token)
-            .header("Accept", "application/json")
-            .header("User-Agent", BROWSER_UA)
-            .build();
-        try (Response res = EcoApp.httpClient().newCall(req).execute()) {
-            if (!res.isSuccessful() || res.body() == null) throw new IOException("Spotify API HTTP " + res.code());
-            JSONObject root = new JSONObject(res.body().string());
-            JSONObject pl = optPointerObj(root, "data", "playlistV2");
-            if (pl == null) throw new IOException("Spotify playlist missing");
-            String title = pl.optString("name", "");
-            JSONObject content = pl.optJSONObject("content");
-            int totalCount = content != null ? content.optInt("totalCount", -1) : -1;
-            JSONArray items = content != null ? content.optJSONArray("items") : null;
-            List<Track> tracks = new ArrayList<>();
-            int rawLen = items == null ? 0 : items.length();
-            if (items != null) {
-                for (int i = 0; i < items.length(); i++) {
-                    JSONObject item = items.optJSONObject(i);
-                    JSONObject data = optPointerObj(item, "itemV2", "data");
-                    if (data == null) continue;
-                    String tName = data.optString("name", "").trim();
-                    if (tName.isEmpty() || isUnavailableTitle(tName)) continue;
-                    StringBuilder artists = new StringBuilder();
-                    JSONArray aItems = optPointerArr(data, "artists", "items");
-                    if (aItems != null) {
-                        for (int j = 0; j < aItems.length(); j++) {
-                            String an = optPointerString(aItems.optJSONObject(j), "profile", "name");
-                            if (an != null && !an.trim().isEmpty()) {
-                                if (artists.length() > 0) artists.append(", ");
-                                artists.append(an.trim());
-                            }
-                        }
-                    }
-                    long durMs = 0;
-                    JSONObject td = data.optJSONObject("trackDuration");
-                    if (td != null) durMs = td.optLong("totalMilliseconds", 0);
-                    int dur = (int) ((durMs + 500) / 1000);
-                    String cover = null;
-                    JSONArray srcs = optPointerArr(data, "albumOfTrack", "coverArt", "sources");
-                    if (srcs != null && srcs.length() > 0) {
-                        String u = srcs.optJSONObject(0) != null ? srcs.optJSONObject(0).optString("url", "") : "";
-                        if (Urls.isSafeHttpsUrl(u)) cover = u;
-                    }
-                    String artist = artists.toString();
-                    String display = artist.isEmpty() ? tName : (artist + " - " + tName);
-                    tracks.add(Track.fromSearch(artist, tName, display, dur, cover));
-                }
-            }
-            return new SpotifyPage(title, tracks, rawLen, totalCount);
-        }
-    }
-
-    private static JSONObject extractSpotifyNextData(String html) throws Exception {
-        String marker = "<script id=\"__NEXT_DATA__\"";
-        int idx = html.indexOf(marker);
-        if (idx < 0) throw new IOException("Spotify __NEXT_DATA__ missing");
-        int start = html.indexOf('>', idx);
-        if (start < 0) throw new IOException("Spotify __NEXT_DATA__ malformed");
-        int end = html.indexOf("</script>", start + 1);
-        if (end < 0) throw new IOException("Spotify __NEXT_DATA__ unclosed");
-        return new JSONObject(html.substring(start + 1, end));
-    }
-
-    // ---- Apple Music (JSON-LD public metadata) ----
-
-    private static LoadedSource loadAppleMusic(Urls.ParsedInput input) throws Exception {
-        String html = fetchPublicHtml(input.canonical);
-        Pattern p = Pattern.compile("<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
-        Matcher m = p.matcher(html);
-        String title = "Apple Music";
-        List<Track> tracks = new ArrayList<>();
-        while (m.find()) {
-            String jsonStr = m.group(1);
-            if (jsonStr == null) continue;
-            try {
-                JSONObject obj = new JSONObject(jsonStr.trim());
-                String type = obj.optString("@type", "");
-                if (!("MusicAlbum".equals(type) || "MusicPlaylist".equals(type) || "MusicRecording".equals(type))) continue;
-                String name = obj.optString("name", "").trim();
-                if (!name.isEmpty()) title = name;
-                String cover = obj.optString("image", "");
-                if (!Urls.isSafeHttpsUrl(cover)) cover = null;
-                String defaultArtist = extractLdArtist(obj);
-                JSONArray arr = obj.optJSONArray("track");
-                if (arr != null && arr.length() > 0) {
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject t = arr.optJSONObject(i);
-                        if (t == null) continue;
-                        if (input.songId != null) {
-                            String tu = t.optString("url", "");
-                            if (!tu.isEmpty() && !tu.contains(input.songId)) continue;
-                        }
-                        String tn = t.optString("name", "").trim();
-                        if (tn.isEmpty() || isUnavailableTitle(tn)) continue;
-                        String ar = extractLdArtist(t);
-                        if (ar.isEmpty()) ar = defaultArtist;
-                        String disp = ar.isEmpty() ? tn : (ar + " - " + tn);
-                        tracks.add(Track.fromSearch(ar, tn, disp, parseIsoDuration(t.optString("duration", "")), cover));
-                    }
-                } else if ("MusicRecording".equals(type) && !name.isEmpty()) {
-                    String disp = defaultArtist.isEmpty() ? name : (defaultArtist + " - " + name);
-                    tracks.add(Track.fromSearch(defaultArtist, name, disp, parseIsoDuration(obj.optString("duration", "")), cover));
-                }
-            } catch (Exception ignored) { }
-        }
-        if (tracks.isEmpty()) throw new IOException("No Apple Music tracks found");
-        return buildBufferedSource(title, input.canonical, tracks, input.isSingleTrack());
-    }
-
-    private static String extractLdArtist(JSONObject obj) {
-        Object ba = obj.opt("byArtist");
-        if (ba instanceof JSONObject) return ((JSONObject) ba).optString("name", "").trim();
-        if (ba instanceof JSONArray) {
-            JSONArray a = (JSONArray) ba;
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject o = a.optJSONObject(i);
-                String n = o != null ? o.optString("name", "").trim() : "";
-                if (!n.isEmpty()) {
-                    if (sb.length() > 0) sb.append(", ");
-                    sb.append(n);
-                }
-            }
-            return sb.toString();
-        }
-        return "";
-    }
-
-    private static int parseIsoDuration(String iso) {
-        if (iso == null || !iso.startsWith("PT")) return 0;
-        int secs = 0;
-        Matcher m = Pattern.compile("(\\d+)([HMS])").matcher(iso);
-        while (m.find()) {
-            int v = Integer.parseInt(m.group(1));
-            String u = m.group(2);
-            if ("H".equals(u)) secs += v * 3600;
-            else if ("M".equals(u)) secs += v * 60;
-            else secs += v;
-        }
-        return secs;
     }
 
     // ---- SoundCloud / Bandcamp / Remote HTTPS ----
@@ -758,6 +491,10 @@ public final class Extractor {
                 if (!a.isUrl() || a.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
                 int rate = a.getAverageBitrate();
                 int score = rate > 0 && rate <= 160 ? 10000 + rate : (rate > 160 ? 5000 - rate : -10000);
+                AudioTrackType trackType = a.getAudioTrackType();
+                if (trackType == AudioTrackType.DUBBED || trackType == AudioTrackType.DESCRIPTIVE) {
+                    score -= 2000;
+                }
                 if (score > bestScore) { best = a; bestScore = score; }
             }
             if (best == null) throw new IOException("No compatible audio stream");
@@ -841,49 +578,5 @@ public final class Extractor {
             else score -= Math.min(80, diff / 4);
         }
         return score;
-    }
-
-    private static String fetchPublicHtml(String url) throws IOException {
-        Request req = new Request.Builder()
-            .url(url)
-            .header("User-Agent", BROWSER_UA)
-            .build();
-        try (Response res = EcoApp.httpClient().newCall(req).execute()) {
-            if (!res.isSuccessful() || res.body() == null) throw new IOException("HTTP " + res.code());
-            return res.body().string();
-        }
-    }
-
-    private static JSONObject optPointerObj(JSONObject root, String... keys) {
-        JSONObject cur = root;
-        for (String k : keys) {
-            if (cur == null) return null;
-            cur = cur.optJSONObject(k);
-        }
-        return cur;
-    }
-
-    private static JSONArray optPointerArr(JSONObject root, String... keys) {
-        if (keys.length == 0) return null;
-        JSONObject cur = root;
-        for (int i = 0; i < keys.length - 1; i++) {
-            if (cur == null) return null;
-            cur = cur.optJSONObject(keys[i]);
-        }
-        return cur == null ? null : cur.optJSONArray(keys[keys.length - 1]);
-    }
-
-    private static String optPointerString(JSONObject root, String... keys) {
-        if (keys.length == 0) return null;
-        JSONObject cur = root;
-        for (int i = 0; i < keys.length - 1; i++) {
-            if (cur == null) return null;
-            cur = cur.optJSONObject(keys[i]);
-        }
-        return cur == null ? null : cur.optString(keys[keys.length - 1], null);
-    }
-
-    private static String enc(String s) {
-        return URLEncoder.encode(s == null ? "" : s, StandardCharsets.UTF_8);
     }
 }

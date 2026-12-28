@@ -1,6 +1,7 @@
 package dev.sapi.ecomusic;
 
 import android.app.Application;
+import android.content.ComponentCallbacks2;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import okhttp3.ConnectionPool;
@@ -17,6 +18,11 @@ public final class EcoApp extends Application {
 
     private static volatile OkHttpClient sharedClient;
     private static volatile OkHttpClient streamingClient;
+    private static final TrackChunkCache CHUNK_CACHE = new TrackChunkCache();
+
+    public static TrackChunkCache chunkCache() {
+        return CHUNK_CACHE;
+    }
 
     public static OkHttpClient httpClient() {
         OkHttpClient client = sharedClient;
@@ -37,7 +43,7 @@ public final class EcoApp extends Application {
         return client;
     }
 
-    /** Dedicated streaming client with keep-alive pool, retryOnConnectionFailure, and no whole-call cutoff. */
+    /** Dedicated streaming client with keep-alive pool, fast dead-socket recovery, and no whole-call cutoff. */
     public static OkHttpClient streamingClient() {
         OkHttpClient client = streamingClient;
         if (client == null) {
@@ -46,8 +52,8 @@ public final class EcoApp extends Application {
                 if (client == null) {
                     client = httpClient().newBuilder()
                         .connectionPool(new ConnectionPool(4, 2, TimeUnit.MINUTES))
-                        .connectTimeout(10, TimeUnit.SECONDS)
-                        .readTimeout(12, TimeUnit.SECONDS)
+                        .connectTimeout(8, TimeUnit.SECONDS)
+                        .readTimeout(8, TimeUnit.SECONDS)
                         .callTimeout(0, TimeUnit.SECONDS)
                         .retryOnConnectionFailure(true)
                         .followRedirects(true)
@@ -70,7 +76,9 @@ public final class EcoApp extends Application {
                 r.headers().forEach((key, values) -> { b.removeHeader(key); for (String v : values) b.addHeader(key, v); });
                 byte[] data = r.dataToSend();
                 RequestBody body = data != null ? RequestBody.create(data, null) : null;
-                if (body == null && (r.httpMethod().equals("POST") || r.httpMethod().equals("PUT"))) body = RequestBody.create(new byte[0], null);
+                if (body == null && (r.httpMethod().equals("POST") || r.httpMethod().equals("PUT"))) {
+                    body = RequestBody.create(new byte[0], null);
+                }
                 b.method(r.httpMethod(), body);
                 try (okhttp3.Response result = client.newCall(b.build()).execute()) {
                     return new Response(result.code(), result.message(), result.headers().toMultimap(),
@@ -78,5 +86,13 @@ public final class EcoApp extends Application {
                 }
             }
         });
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            || level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+            CHUNK_CACHE.clear();
+        }
     }
 }

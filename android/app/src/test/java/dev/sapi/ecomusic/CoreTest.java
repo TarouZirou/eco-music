@@ -146,4 +146,60 @@ public class CoreTest {
         assertEquals(3842189L, ChunkedHttpDataSource.computeChunkEnd(3800000L, chunk, -1L, 3842190L));
         assertEquals(16383L, ChunkedHttpDataSource.computeChunkEnd(0L, chunk, 16384L, 3842190L));
     }
+
+    @Test public void trackChunkCacheServesSlicesAndBoundsMemory() {
+        TrackChunkCache cache = new TrackChunkCache(128 * 1024L);
+        byte[] a = new byte[64 * 1024];
+        byte[] b = new byte[64 * 1024];
+        byte[] c = new byte[64 * 1024];
+        a[100] = 42;
+        b[0] = 77;
+        c[10] = 99;
+
+        cache.put("track1", 0L, a);
+        cache.put("track1", 64 * 1024L, b);
+        cache.putTotalLength("track1", 500_000L);
+        assertEquals(128 * 1024L, cache.sizeBytes());
+        assertEquals(500_000L, cache.getTotalLength("track1"));
+
+        TrackChunkCache.Slice hitA = cache.find("track1", 100L);
+        assertNotNull(hitA);
+        assertEquals(42, hitA.data[hitA.offset]);
+        assertEquals(64 * 1024 - 100, hitA.length);
+
+        // Inserting third chunk evicts LRU (b, since a was just touched!)
+        cache.put("track1", 128 * 1024L, c);
+        assertEquals(128 * 1024L, cache.sizeBytes());
+        assertNotNull(cache.find("track1", 0L));
+        assertNull(cache.find("track1", 64 * 1024L));
+        assertNotNull(cache.find("track1", 128 * 1024L + 10));
+
+        // Switching track immediately drops previous track chunks
+        cache.put("track2", 0L, b);
+        assertEquals(64 * 1024L, cache.sizeBytes());
+        assertNull(cache.find("track1", 0L));
+        assertEquals(-1L, cache.getTotalLength("track1"));
+        assertNotNull(cache.find("track2", 0L));
+    }
+
+    @Test public void trackFilterHandlesRegexCaseAndErrors() {
+        List<Extractor.Track> list = List.of(
+            new Extractor.Track("Steve Reich - Four Organs", "https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+            new Extractor.Track("Steve Reich - Four Organs (Live)", "https://www.youtube.com/watch?v=bbbbbbbbbbb"),
+            new Extractor.Track("Camel - Nimrodel", "https://www.youtube.com/watch?v=ccccccccccc")
+        );
+        TrackFilter.Result all = TrackFilter.apply(list, "", false);
+        assertFalse(all.hasError());
+        assertEquals(3, all.titles.size());
+
+        TrackFilter.Result studio = TrackFilter.apply(list, "^(?!.*live).*organs", false);
+        assertFalse(studio.hasError());
+        assertEquals(List.of(0), studio.indices);
+
+        TrackFilter.Result caseSensitive = TrackFilter.apply(list, "organs", true);
+        assertEquals(0, caseSensitive.indices.size());
+
+        TrackFilter.Result bad = TrackFilter.apply(list, "[unclosed", false);
+        assertTrue(bad.hasError());
+    }
 }

@@ -11,10 +11,12 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.ResolvingDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.SeekParameters;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultAllocator;
@@ -33,10 +35,16 @@ import java.util.concurrent.Future;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class PlaybackService extends MediaSessionService {
     public static final String ACTION_SET_AB_LOOP = "dev.sapi.ecomusic.SET_AB_LOOP";
+    public static final String ACTION_GET_AB_LOOP = "dev.sapi.ecomusic.GET_AB_LOOP";
     public static final String EXTRA_AB_START_MS = "a_ms";
     public static final String EXTRA_AB_END_MS = "b_ms";
 
+    private static final long BUFFER_STALL_TIMEOUT_MS = 12_000L;
+    private static final int MAX_ERROR_RETRIES = 4;
+    private static final int MAX_STALL_RECOVERIES = 3;
+
     private ExoPlayer player;
+    private AbLoopController abLoop;
     private MediaSession session;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -44,11 +52,7 @@ public final class PlaybackService extends MediaSessionService {
     private String lastWarmedUrl = null;
     private int retries = 0, generation = 0;
     private int stallRecoveries = 0;
-    private long stallWatchPosMs = -1;
-    private long abStartMs = -1;
-    private long abEndMs = -1;
-
-    private static final long BUFFER_STALL_TIMEOUT_MS = 18_000L;
+    private long stallWatchPosMs = -1L;
 
     private final Runnable bufferStallWatchdog = new Runnable() {
         @Override public void run() {
@@ -61,7 +65,7 @@ public final class PlaybackService extends MediaSessionService {
                 handler.postDelayed(this, BUFFER_STALL_TIMEOUT_MS);
                 return;
             }
-            if (++stallRecoveries > 3) return;
+            if (++stallRecoveries > MAX_STALL_RECOVERIES) return;
             MediaItem cur = player.getCurrentMediaItem();
             if (cur != null) {
                 Extractor.invalidate(cur.mediaId);
@@ -87,47 +91,25 @@ public final class PlaybackService extends MediaSessionService {
         handler.removeCallbacks(bufferStallWatchdog);
     }
 
-    private final Runnable abPoll = new Runnable() {
-        @Override public void run() {
-            if (player == null || abStartMs < 0 || abEndMs <= abStartMs + 200) return;
-            if (player.isPlaying() && player.getCurrentPosition() >= abEndMs) {
-                player.seekTo(abStartMs);
-            }
-            handler.postDelayed(this, 100);
-        }
-    };
-
-    private void updateAbLoop(long startMs, long endMs) {
-        handler.removeCallbacks(abPoll);
-        if (startMs >= 0 && endMs > startMs + 200) {
-            abStartMs = startMs;
-            abEndMs = endMs;
-            if (player != null && player.getCurrentPosition() >= abEndMs) {
-                player.seekTo(abStartMs);
-            }
-            handler.postDelayed(abPoll, 100);
-        } else {
-            abStartMs = -1;
-            abEndMs = -1;
-        }
-    }
-
     @Override public void onCreate() {
         super.onCreate();
-        var http = new ChunkedHttpDataSource.Factory(EcoApp.streamingClient(), EcoApp.USER_AGENT);
+        var http = new ChunkedHttpDataSource.Factory(
+            EcoApp.streamingClient(), EcoApp.USER_AGENT, EcoApp.chunkCache());
         var upstream = new DefaultDataSource.Factory(this, http);
         var resolving = new ResolvingDataSource.Factory(upstream, spec -> {
             String u = spec.uri.toString();
             if (u.startsWith("content://") || u.startsWith("file://")) return spec;
-            return spec.withUri(Extractor.resolve(u));
+            return spec.buildUpon().setUri(Extractor.resolve(u)).setKey(u).build();
         });
         var allocator = new DefaultAllocator(true, 32 * 1024);
         var buffers = new DefaultLoadControl.Builder()
             .setAllocator(allocator)
-            .setBufferDurationsMs(30_000, 60_000, 1_000, 2_500)
-            .setTargetBufferBytes(4 * 1024 * 1024)
+            .setBufferDurationsMs(45_000, 120_000, 400, 1_500)
+            .setTargetBufferBytes(8 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(15_000, false).build();
+            // Keep 3 min of compressed audio in SampleQueue so A-B repeats loop in RAM with zero buffering.
+            .setBackBuffer(180_000, true)
+            .build();
         var trackSelector = new DefaultTrackSelector(this);
         trackSelector.setParameters(trackSelector.buildUponParameters()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
@@ -135,17 +117,24 @@ public final class PlaybackService extends MediaSessionService {
         player = new ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(new DefaultMediaSourceFactory(resolving))
-            .setLoadControl(buffers).build();
+            .setLoadControl(buffers)
+            .build();
+        player.setSeekParameters(SeekParameters.EXACT);
         player.setAudioAttributes(new AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true);
         player.setHandleAudioBecomingNoisy(true);
         player.setWakeMode(C.WAKE_MODE_NETWORK);
+        abLoop = new AbLoopController(player, handler);
+
         player.addListener(new Player.Listener() {
             @Override public void onMediaItemTransition(MediaItem item, int reason) {
                 generation++; retries = 0; stallRecoveries = 0;
                 cancelBufferWatchdog();
-                updateAbLoop(-1, -1);
+                abLoop.onMediaItemTransition();
                 warmNext();
+            }
+            @Override public void onTimelineChanged(Timeline timeline, int reason) {
+                abLoop.onTimelineChanged();
             }
             @Override public void onPlayerError(PlaybackException error) {
                 cancelBufferWatchdog();
@@ -154,7 +143,7 @@ public final class PlaybackService extends MediaSessionService {
                 final long position = Math.max(0L, player.getCurrentPosition());
                 final MediaItem cur = player.getCurrentMediaItem();
                 final String failedId = cur != null ? cur.mediaId : null;
-                if (++retries > 4) { player.pause(); return; }
+                if (++retries > MAX_ERROR_RETRIES) { player.pause(); return; }
                 long delay = (1L << (retries - 1)) * 1000L; // 1s, 2s, 4s, 8s
                 handler.postDelayed(() -> {
                     if (token != generation || !player.getPlayWhenReady()) return;
@@ -170,6 +159,7 @@ public final class PlaybackService extends MediaSessionService {
                     stallRecoveries = 0;
                     cancelBufferWatchdog();
                 }
+                abLoop.onIsPlayingChanged(isPlaying);
             }
             @Override public void onPlayWhenReadyChanged(boolean ready, int reason) {
                 if (!ready) {
@@ -188,35 +178,41 @@ public final class PlaybackService extends MediaSessionService {
                 if (state == Player.STATE_READY) {
                     warmNext();
                 } else if (state == Player.STATE_ENDED) {
-                    if (abStartMs >= 0 && abEndMs > abStartMs + 200) {
-                        player.seekTo(abStartMs);
-                        player.play();
-                    } else {
+                    if (!abLoop.handlePlaybackEnded()) {
                         player.pause();
                     }
                 }
             }
         });
+
         PendingIntent activity = PendingIntent.getActivity(this, 0,
             new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        SessionCommand abCmd = new SessionCommand(ACTION_SET_AB_LOOP, Bundle.EMPTY);
+        SessionCommand setAbCmd = new SessionCommand(ACTION_SET_AB_LOOP, Bundle.EMPTY);
+        SessionCommand getAbCmd = new SessionCommand(ACTION_GET_AB_LOOP, Bundle.EMPTY);
         session = new MediaSession.Builder(this, player).setSessionActivity(activity)
             .setCallback(new MediaSession.Callback() {
                 @Override public MediaSession.ConnectionResult onConnect(MediaSession s, MediaSession.ControllerInfo c) {
-                    if (!getPackageName().equals(c.getPackageName()) && !c.isTrusted())
+                    if (!getPackageName().equals(c.getPackageName()) && !c.isTrusted()) {
                         return MediaSession.ConnectionResult.reject();
+                    }
                     var sessionCmds = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
-                        .buildUpon().add(abCmd).build();
+                        .buildUpon().add(setAbCmd).add(getAbCmd).build();
                     return MediaSession.ConnectionResult.accept(
                         sessionCmds, MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS);
                 }
                 @Override public ListenableFuture<SessionResult> onCustomCommand(
                         MediaSession s, MediaSession.ControllerInfo c, SessionCommand cmd, Bundle args) {
                     if (ACTION_SET_AB_LOOP.equals(cmd.customAction)) {
-                        long a = args != null ? args.getLong(EXTRA_AB_START_MS, -1) : -1;
-                        long b = args != null ? args.getLong(EXTRA_AB_END_MS, -1) : -1;
-                        updateAbLoop(a, b);
+                        long a = args != null ? args.getLong(EXTRA_AB_START_MS, -1L) : -1L;
+                        long b = args != null ? args.getLong(EXTRA_AB_END_MS, -1L) : -1L;
+                        abLoop.setRange(a, b);
                         return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS));
+                    }
+                    if (ACTION_GET_AB_LOOP.equals(cmd.customAction)) {
+                        Bundle extras = new Bundle();
+                        extras.putLong(EXTRA_AB_START_MS, abLoop.getStartMs());
+                        extras.putLong(EXTRA_AB_END_MS, abLoop.getEndMs());
+                        return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS, extras));
                     }
                     return MediaSession.Callback.super.onCustomCommand(s, c, cmd, args);
                 }
@@ -225,8 +221,7 @@ public final class PlaybackService extends MediaSessionService {
                     List<MediaItem> safe = new ArrayList<>();
                     try {
                         for (MediaItem item : items) {
-                            String id = item.mediaId;
-                            String normalized = validateMediaId(id);
+                            String normalized = validateMediaId(item.mediaId);
                             MediaItem.Builder mb = new MediaItem.Builder()
                                 .setMediaId(normalized).setUri(normalized)
                                 .setMediaMetadata(item.mediaMetadata);
@@ -268,13 +263,18 @@ public final class PlaybackService extends MediaSessionService {
     @Override public MediaSession onGetSession(MediaSession.ControllerInfo c) { return session; }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
-        if (!player.getPlayWhenReady() || player.getMediaItemCount() == 0 || player.getPlaybackState() == Player.STATE_ENDED) stopSelf();
+        if (!player.getPlayWhenReady() || player.getMediaItemCount() == 0
+            || player.getPlaybackState() == Player.STATE_ENDED) {
+            stopSelf();
+        }
     }
 
     @Override public void onDestroy() {
         generation++;
         handler.removeCallbacksAndMessages(null);
         worker.shutdownNow();
+        if (abLoop != null) abLoop.release();
+        EcoApp.chunkCache().clear();
         if (session != null) session.release();
         if (player != null) player.release();
         super.onDestroy();

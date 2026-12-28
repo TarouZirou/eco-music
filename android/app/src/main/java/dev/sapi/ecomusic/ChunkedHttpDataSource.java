@@ -1,12 +1,12 @@
 package dev.sapi.ecomusic;
 
 import android.net.Uri;
-import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.BaseDataSource;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -23,13 +23,14 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /**
- * Bounded HTTP Range chunked DataSource backed by OkHttp.
+ * Bounded HTTP Range chunked DataSource backed by OkHttp and an optional active-track RAM cache.
  *
  * <p>YouTube's {@code googlevideo.com} CDN throttles open-ended progressive HTTP GET requests
  * after an initial burst, and idle long-lived sockets get silently dropped by mobile/NAT timeouts.
  * Fetching in explicit 512 KiB HTTP Range chunks keeps transfers unthrottled, returns connections
- * cleanly to OkHttp's keep-alive pool between chunks, and transparently retries transient mid-stream
- * network errors at the exact byte offset without stalling ExoPlayer into repeated buffering.
+ * cleanly to OkHttp's keep-alive pool between chunks, transparently retries transient mid-stream
+ * network errors at the exact byte offset, and caches completed chunks in RAM so A-B repeats and
+ * seek scrubbing complete instantaneously with zero network round-trips.
  */
 @UnstableApi
 public final class ChunkedHttpDataSource extends BaseDataSource {
@@ -42,31 +43,41 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         private final OkHttpClient client;
         private final String userAgent;
         private final long chunkBytes;
+        private final TrackChunkCache cache;
 
         public Factory(OkHttpClient client, String userAgent) {
-            this(client, userAgent, DEFAULT_CHUNK_BYTES);
+            this(client, userAgent, DEFAULT_CHUNK_BYTES, null);
         }
 
-        public Factory(OkHttpClient client, String userAgent, long chunkBytes) {
+        public Factory(OkHttpClient client, String userAgent, TrackChunkCache cache) {
+            this(client, userAgent, DEFAULT_CHUNK_BYTES, cache);
+        }
+
+        public Factory(OkHttpClient client, String userAgent, long chunkBytes, TrackChunkCache cache) {
             this.client = client;
             this.userAgent = userAgent;
             this.chunkBytes = Math.max(64L * 1024L, chunkBytes);
+            this.cache = cache;
         }
 
         @Override public DataSource createDataSource() {
-            return new ChunkedHttpDataSource(client, userAgent, chunkBytes);
+            return new ChunkedHttpDataSource(client, userAgent, chunkBytes, cache);
         }
     }
 
     private final OkHttpClient client;
     private final String userAgent;
     private final long chunkBytes;
+    private final TrackChunkCache cache;
 
-    @Nullable private DataSpec dataSpec;
-    @Nullable private Uri uri;
-    @Nullable private Call activeCall;
-    @Nullable private Response activeResponse;
-    @Nullable private InputStream activeStream;
+    private DataSpec dataSpec;
+    private Uri uri;
+    private String cacheKey;
+    private Call activeCall;
+    private Response activeResponse;
+    private InputStream activeStream;
+    private ByteArrayOutputStream chunkAccum;
+    private long activeChunkStart = -1L;
     private Map<String, List<String>> responseHeaders = Collections.emptyMap();
 
     private boolean opened;
@@ -79,32 +90,53 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
     private int midChunkRetries;
 
     ChunkedHttpDataSource(OkHttpClient client, String userAgent, long chunkBytes) {
+        this(client, userAgent, chunkBytes, null);
+    }
+
+    ChunkedHttpDataSource(OkHttpClient client, String userAgent, long chunkBytes, TrackChunkCache cache) {
         super(/* isNetwork= */ true);
         this.client = client;
         this.userAgent = userAgent;
         this.chunkBytes = Math.max(1024L, chunkBytes);
+        this.cache = cache;
     }
 
     @Override public long open(DataSpec spec) throws IOException {
         this.dataSpec = spec;
         this.uri = spec.uri;
+        this.cacheKey = (spec.key != null && !spec.key.isEmpty())
+            ? spec.key : (spec.uri != null ? spec.uri.toString() : null);
         this.currentPosition = Math.max(0L, spec.position);
         this.requestedEnd = spec.length != C.LENGTH_UNSET
             ? this.currentPosition + spec.length : C.LENGTH_UNSET;
         this.totalLength = parseClen(spec.uri != null ? spec.uri.toString() : null);
+        if (this.totalLength == C.LENGTH_UNSET && cache != null && cacheKey != null) {
+            long cachedLen = cache.getTotalLength(cacheKey);
+            if (cachedLen > 0L) {
+                this.totalLength = cachedLen;
+            }
+        }
         this.rangeSupported = true;
         this.chunkBytesRemaining = C.LENGTH_UNSET;
         this.lastChunkBytesRead = 0L;
         this.midChunkRetries = 0;
+        this.chunkAccum = null;
+        this.activeChunkStart = -1L;
         this.responseHeaders = Collections.emptyMap();
 
         transferInitializing(spec);
 
-        if ((requestedEnd != C.LENGTH_UNSET && currentPosition >= requestedEnd)
-            || (totalLength != C.LENGTH_UNSET && currentPosition >= totalLength)) {
+        if (isAtEnd()) {
             opened = true;
             transferStarted(spec);
             return 0L;
+        }
+
+        // Fast path: if the starting byte offset is already cached in RAM, open with zero network I/O.
+        if (cache != null && cacheKey != null && cache.find(cacheKey, currentPosition) != null) {
+            opened = true;
+            transferStarted(spec);
+            return remainingLength();
         }
 
         boolean hasData = openNextChunkWithRetry();
@@ -113,7 +145,10 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         if (!hasData) {
             return 0L;
         }
+        return remainingLength();
+    }
 
+    private long remainingLength() {
         long remaining = C.LENGTH_UNSET;
         if (requestedEnd != C.LENGTH_UNSET) {
             remaining = Math.max(0L, requestedEnd - currentPosition);
@@ -133,6 +168,24 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             if (isAtEnd()) {
                 return C.RESULT_END_OF_INPUT;
             }
+
+            // Serve immediately from RAM cache whenever no active network stream is open.
+            if (activeStream == null && cache != null && cacheKey != null) {
+                TrackChunkCache.Slice hit = cache.find(cacheKey, currentPosition);
+                if (hit != null) {
+                    int toCopy = Math.min(readLength, hit.length);
+                    if (requestedEnd != C.LENGTH_UNSET) {
+                        long rem = requestedEnd - currentPosition;
+                        if (rem <= 0) return C.RESULT_END_OF_INPUT;
+                        toCopy = (int) Math.min(toCopy, rem);
+                    }
+                    System.arraycopy(hit.data, hit.offset, buffer, offset, toCopy);
+                    currentPosition += toCopy;
+                    bytesTransferred(toCopy);
+                    return toCopy;
+                }
+            }
+
             if (activeStream == null) {
                 if (!rangeSupported) {
                     return C.RESULT_END_OF_INPUT;
@@ -150,6 +203,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             }
             if (chunkBytesRemaining != C.LENGTH_UNSET) {
                 if (chunkBytesRemaining <= 0) {
+                    commitAccumulatedChunk();
                     finishChunkQuietly();
                     continue;
                 }
@@ -159,12 +213,16 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             try {
                 int n = activeStream.read(buffer, offset, toRead);
                 if (n > 0) {
+                    if (chunkAccum != null) {
+                        chunkAccum.write(buffer, offset, n);
+                    }
                     currentPosition += n;
                     lastChunkBytesRead += n;
                     midChunkRetries = 0;
                     if (chunkBytesRemaining != C.LENGTH_UNSET) {
                         chunkBytesRemaining -= n;
                         if (chunkBytesRemaining == 0) {
+                            commitAccumulatedChunk();
                             // Release cleanly back to OkHttp's keep-alive pool right after chunk completion.
                             finishChunkQuietly();
                         }
@@ -173,6 +231,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
                     return n;
                 }
                 // EOF reached on current chunk stream
+                commitAccumulatedChunk();
                 finishChunkQuietly();
                 if (!rangeSupported || isAtEnd() || lastChunkBytesRead == 0L) {
                     return C.RESULT_END_OF_INPUT;
@@ -188,6 +247,17 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
                 throw e;
             }
         }
+    }
+
+    private void commitAccumulatedChunk() {
+        if (cache != null && cacheKey != null && chunkAccum != null && activeChunkStart >= 0L) {
+            byte[] bytes = chunkAccum.toByteArray();
+            if (bytes.length > 0) {
+                cache.put(cacheKey, activeChunkStart, bytes);
+            }
+        }
+        chunkAccum = null;
+        activeChunkStart = -1L;
     }
 
     private boolean isAtEnd() {
@@ -252,12 +322,12 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             long total = parseTotalFromContentRange(response.header("Content-Range"));
             finishChunkQuietly();
             if (total >= 0) {
-                totalLength = total;
+                setTotalLength(total);
                 if (currentPosition >= total) {
                     return false;
                 }
             } else if (opened && totalLength == C.LENGTH_UNSET && currentPosition > 0L) {
-                totalLength = currentPosition;
+                setTotalLength(currentPosition);
                 return false;
             }
             throw new FileNotFoundException("HTTP 416 Range Not Satisfiable at " + currentPosition);
@@ -285,7 +355,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             String cr = response.header("Content-Range");
             long total = parseTotalFromContentRange(cr);
             if (total > 0) {
-                totalLength = total;
+                setTotalLength(total);
             }
             long cl = body.contentLength();
             if (cl >= 0) {
@@ -293,6 +363,14 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             } else {
                 long span = parseSpanFromContentRange(cr);
                 chunkBytesRemaining = span >= 0 ? span : C.LENGTH_UNSET;
+            }
+            if (cache != null && cacheKey != null
+                && chunkBytesRemaining > 0L && chunkBytesRemaining <= chunkBytes) {
+                activeChunkStart = currentPosition;
+                chunkAccum = new ByteArrayOutputStream((int) chunkBytesRemaining);
+            } else {
+                activeChunkStart = -1L;
+                chunkAccum = null;
             }
             activeStream = body.byteStream();
             return true;
@@ -302,15 +380,24 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         rangeSupported = false;
         long cl = body.contentLength();
         if (cl >= 0) {
-            totalLength = cl;
+            setTotalLength(cl);
         }
         InputStream in = body.byteStream();
         if (currentPosition > 0) {
             skipFully(in, currentPosition);
         }
         chunkBytesRemaining = cl >= 0 ? Math.max(0L, cl - currentPosition) : C.LENGTH_UNSET;
+        activeChunkStart = -1L;
+        chunkAccum = null;
         activeStream = in;
         return chunkBytesRemaining != 0L;
+    }
+
+    private void setTotalLength(long total) {
+        this.totalLength = total;
+        if (cache != null && cacheKey != null && total > 0L) {
+            cache.putTotalLength(cacheKey, total);
+        }
     }
 
     private static void skipFully(InputStream in, long bytesToSkip) throws IOException {
@@ -337,6 +424,8 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
 
     private void finishChunkQuietly() {
         activeCall = null;
+        chunkAccum = null;
+        activeChunkStart = -1L;
         if (activeStream != null) {
             try { activeStream.close(); } catch (Exception ignored) { }
             activeStream = null;
@@ -356,7 +445,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         finishChunkQuietly();
     }
 
-    @Override @Nullable public Uri getUri() {
+    @Override public Uri getUri() {
         return uri;
     }
 
@@ -368,6 +457,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         abortChunkQuietly();
         uri = null;
         dataSpec = null;
+        cacheKey = null;
         responseHeaders = Collections.emptyMap();
         if (opened) {
             opened = false;
@@ -388,7 +478,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         return end;
     }
 
-    static long parseClen(@Nullable String uriStr) {
+    static long parseClen(String uriStr) {
         if (uriStr == null) return C.LENGTH_UNSET;
         int q = uriStr.indexOf('?');
         if (q < 0) return C.LENGTH_UNSET;
@@ -405,7 +495,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         return C.LENGTH_UNSET;
     }
 
-    static long parseTotalFromContentRange(@Nullable String header) {
+    static long parseTotalFromContentRange(String header) {
         if (header == null) return C.LENGTH_UNSET;
         Matcher m = CONTENT_RANGE_PATTERN.matcher(header.trim());
         if (!m.matches()) return C.LENGTH_UNSET;
@@ -419,7 +509,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         }
     }
 
-    static long parseSpanFromContentRange(@Nullable String header) {
+    static long parseSpanFromContentRange(String header) {
         if (header == null) return C.LENGTH_UNSET;
         Matcher m = CONTENT_RANGE_PATTERN.matcher(header.trim());
         if (!m.matches()) return C.LENGTH_UNSET;
