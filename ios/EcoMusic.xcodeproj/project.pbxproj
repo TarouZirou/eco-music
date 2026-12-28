@@ -1,0 +1,440 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		02A553A1B3CDB962AA4FA0A1 /* Bookmarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = FED59542C5DFC43429DB6262 /* Bookmarks.swift */; };
+		030B4E41DF3842F0545D168F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BFD94348B91C25D6CB1E14B1 /* Assets.xcassets */; };
+		751462071CA53D6E454D526E /* BookmarksTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58A65F8B53F9CF8F2F3CA19A /* BookmarksTests.swift */; };
+		7867D677CB533F502AFB3B96 /* YouTubeLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99BE9B12EB09EF317623E2AF /* YouTubeLinkTests.swift */; };
+		9254659D0CAAD8D76C298CAD /* YouTubePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C92DB8FF22D06FE8B132646B /* YouTubePlayer.swift */; };
+		A1679766D0117DF3874E8AB2 /* YouTubeLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B36A2D23818309B2D1DC146 /* YouTubeLink.swift */; };
+		B89ECE4302A7F1B776C9CE69 /* LocalControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 737CD9434146EDC19749D3C7 /* LocalControls.swift */; };
+		D6866D75B6A2D6E0706FE8A1 /* LocalPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5110E1777B49EED94FE17BE4 /* LocalPlayerTests.swift */; };
+		E55674E214D0A8F639013D18 /* LocalPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7CA3CE0B80BF2DA90944D78 /* LocalPlayer.swift */; };
+		F86B8AAEB242317AD8D1BDED /* EcoMusicApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E82E33B14FD48722891EDDC8 /* EcoMusicApp.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		09FEBF063E2CB264656EA051 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 109848A31D09263BFCCFB99D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8EBE03DED818773C309083BE;
+			remoteInfo = EcoMusic;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		5110E1777B49EED94FE17BE4 /* LocalPlayerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPlayerTests.swift; sourceTree = "<group>"; };
+		58A65F8B53F9CF8F2F3CA19A /* BookmarksTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookmarksTests.swift; sourceTree = "<group>"; };
+		5B36A2D23818309B2D1DC146 /* YouTubeLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeLink.swift; sourceTree = "<group>"; };
+		70376A0EAA7FB3D7784D1D1D /* EcoMusic.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = EcoMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		737CD9434146EDC19749D3C7 /* LocalControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalControls.swift; sourceTree = "<group>"; };
+		99BE9B12EB09EF317623E2AF /* YouTubeLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeLinkTests.swift; sourceTree = "<group>"; };
+		BFD94348B91C25D6CB1E14B1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		C92DB8FF22D06FE8B132646B /* YouTubePlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubePlayer.swift; sourceTree = "<group>"; };
+		CF35757401D39096F0CDE7A4 /* EcoMusicTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = EcoMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E82E33B14FD48722891EDDC8 /* EcoMusicApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EcoMusicApp.swift; sourceTree = "<group>"; };
+		F7CA3CE0B80BF2DA90944D78 /* LocalPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPlayer.swift; sourceTree = "<group>"; };
+		FED59542C5DFC43429DB6262 /* Bookmarks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bookmarks.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		06286E9D1727DD8CCC7E33DD /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				58A65F8B53F9CF8F2F3CA19A /* BookmarksTests.swift */,
+				5110E1777B49EED94FE17BE4 /* LocalPlayerTests.swift */,
+				99BE9B12EB09EF317623E2AF /* YouTubeLinkTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		1DC47710FFB2C18098AB6DA1 /* EcoMusic */ = {
+			isa = PBXGroup;
+			children = (
+				BFD94348B91C25D6CB1E14B1 /* Assets.xcassets */,
+				FED59542C5DFC43429DB6262 /* Bookmarks.swift */,
+				E82E33B14FD48722891EDDC8 /* EcoMusicApp.swift */,
+				737CD9434146EDC19749D3C7 /* LocalControls.swift */,
+				F7CA3CE0B80BF2DA90944D78 /* LocalPlayer.swift */,
+				5B36A2D23818309B2D1DC146 /* YouTubeLink.swift */,
+				C92DB8FF22D06FE8B132646B /* YouTubePlayer.swift */,
+			);
+			path = EcoMusic;
+			sourceTree = "<group>";
+		};
+		64546E4E1C957429952C675A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				70376A0EAA7FB3D7784D1D1D /* EcoMusic.app */,
+				CF35757401D39096F0CDE7A4 /* EcoMusicTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		67789989707C56EF32293951 = {
+			isa = PBXGroup;
+			children = (
+				1DC47710FFB2C18098AB6DA1 /* EcoMusic */,
+				06286E9D1727DD8CCC7E33DD /* Tests */,
+				64546E4E1C957429952C675A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		8EBE03DED818773C309083BE /* EcoMusic */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 54F7F7238B49F26E5233379A /* Build configuration list for PBXNativeTarget "EcoMusic" */;
+			buildPhases = (
+				6F55BC95B78E7B3BA237CED2 /* Sources */,
+				077787D9A442A094D992D33A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EcoMusic;
+			packageProductDependencies = (
+			);
+			productName = EcoMusic;
+			productReference = 70376A0EAA7FB3D7784D1D1D /* EcoMusic.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A0EA5D45C49A26AC9027E15D /* EcoMusicTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7F18F3A061E9CCE59A40309B /* Build configuration list for PBXNativeTarget "EcoMusicTests" */;
+			buildPhases = (
+				C2B557B20C09D9068A027FBD /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				5A210525214B9613516178AB /* PBXTargetDependency */,
+			);
+			name = EcoMusicTests;
+			packageProductDependencies = (
+			);
+			productName = EcoMusicTests;
+			productReference = CF35757401D39096F0CDE7A4 /* EcoMusicTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		109848A31D09263BFCCFB99D /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 903EB20C0BA7EC73A7BF923E /* Build configuration list for PBXProject "EcoMusic" */;
+			developmentRegion = ja;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				ja,
+			);
+			mainGroup = 67789989707C56EF32293951;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 64546E4E1C957429952C675A /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				8EBE03DED818773C309083BE /* EcoMusic */,
+				A0EA5D45C49A26AC9027E15D /* EcoMusicTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		077787D9A442A094D992D33A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				030B4E41DF3842F0545D168F /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6F55BC95B78E7B3BA237CED2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				02A553A1B3CDB962AA4FA0A1 /* Bookmarks.swift in Sources */,
+				F86B8AAEB242317AD8D1BDED /* EcoMusicApp.swift in Sources */,
+				B89ECE4302A7F1B776C9CE69 /* LocalControls.swift in Sources */,
+				E55674E214D0A8F639013D18 /* LocalPlayer.swift in Sources */,
+				A1679766D0117DF3874E8AB2 /* YouTubeLink.swift in Sources */,
+				9254659D0CAAD8D76C298CAD /* YouTubePlayer.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C2B557B20C09D9068A027FBD /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				751462071CA53D6E454D526E /* BookmarksTests.swift in Sources */,
+				D6866D75B6A2D6E0706FE8A1 /* LocalPlayerTests.swift in Sources */,
+				7867D677CB533F502AFB3B96 /* YouTubeLinkTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		5A210525214B9613516178AB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8EBE03DED818773C309083BE /* EcoMusic */;
+			targetProxy = 09FEBF063E2CB264656EA051 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		09A404796F8F20BBCC969808 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.4.2;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		1B7CCC1266A7ECB2273FB9E8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.4.2;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		65EE73F601FA542F6689A352 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = "EcoMusic-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Eco Music";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.sapi.ecomusic;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		7C1E9958CD01C2B7356EA1CC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = "EcoMusic-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Eco Music";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.sapi.ecomusic;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		B2B951C9F5FDA96BEB2B369E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.sapi.ecomusic.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 2;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/EcoMusic.app/EcoMusic";
+			};
+			name = Release;
+		};
+		F542220883D3C84AD1E341B6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.sapi.ecomusic.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 2;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/EcoMusic.app/EcoMusic";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		54F7F7238B49F26E5233379A /* Build configuration list for PBXNativeTarget "EcoMusic" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7C1E9958CD01C2B7356EA1CC /* Debug */,
+				65EE73F601FA542F6689A352 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		7F18F3A061E9CCE59A40309B /* Build configuration list for PBXNativeTarget "EcoMusicTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F542220883D3C84AD1E341B6 /* Debug */,
+				B2B951C9F5FDA96BEB2B369E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		903EB20C0BA7EC73A7BF923E /* Build configuration list for PBXProject "EcoMusic" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				09A404796F8F20BBCC969808 /* Debug */,
+				1B7CCC1266A7ECB2273FB9E8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 109848A31D09263BFCCFB99D /* Project object */;
+}

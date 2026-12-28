@@ -5,6 +5,8 @@ YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp など�
 デスクトップ版は Rust と egui で実装し、HiDPI に対応した画面を CPU で描画します。次曲の先読みと再生キューは各 OS で共通です。
 Google や各配信サービスの公式クライアントではありません。
 
+iPadOS 17 以降では、YouTube の埋め込みプレーヤーと端末内の音声ファイルを利用できます。対応範囲は [iPad 版の使い方とビルド手順](ios/README.md) を参照してください。
+
 ## 機能と範囲
 
 | 項目 | デスクトップ（Linux / macOS / Windows） | Android |
