@@ -12,7 +12,6 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.datasource.DefaultDataSource;
-import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.ResolvingDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -42,9 +41,51 @@ public final class PlaybackService extends MediaSessionService {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Future<?> prefetch;
+    private String lastWarmedUrl = null;
     private int retries = 0, generation = 0;
+    private int stallRecoveries = 0;
+    private long stallWatchPosMs = -1;
     private long abStartMs = -1;
     private long abEndMs = -1;
+
+    private static final long BUFFER_STALL_TIMEOUT_MS = 18_000L;
+
+    private final Runnable bufferStallWatchdog = new Runnable() {
+        @Override public void run() {
+            if (player == null || !player.getPlayWhenReady() || player.getPlaybackState() != Player.STATE_BUFFERING) {
+                return;
+            }
+            long curPos = player.getCurrentPosition();
+            if (curPos != stallWatchPosMs) {
+                stallWatchPosMs = curPos;
+                handler.postDelayed(this, BUFFER_STALL_TIMEOUT_MS);
+                return;
+            }
+            if (++stallRecoveries > 3) return;
+            MediaItem cur = player.getCurrentMediaItem();
+            if (cur != null) {
+                Extractor.invalidate(cur.mediaId);
+            } else {
+                Extractor.invalidate();
+            }
+            int index = player.getCurrentMediaItemIndex();
+            player.stop();
+            player.seekTo(index, Math.max(0L, curPos));
+            player.prepare();
+        }
+    };
+
+    private void armBufferWatchdog() {
+        handler.removeCallbacks(bufferStallWatchdog);
+        if (player != null && player.getPlayWhenReady() && player.getPlaybackState() == Player.STATE_BUFFERING) {
+            stallWatchPosMs = player.getCurrentPosition();
+            handler.postDelayed(bufferStallWatchdog, BUFFER_STALL_TIMEOUT_MS);
+        }
+    }
+
+    private void cancelBufferWatchdog() {
+        handler.removeCallbacks(bufferStallWatchdog);
+    }
 
     private final Runnable abPoll = new Runnable() {
         @Override public void run() {
@@ -73,9 +114,7 @@ public final class PlaybackService extends MediaSessionService {
 
     @Override public void onCreate() {
         super.onCreate();
-        var http = new DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 EcoMusic/0.5")
-            .setConnectTimeoutMs(15000).setReadTimeoutMs(20000);
+        var http = new ChunkedHttpDataSource.Factory(EcoApp.streamingClient(), EcoApp.USER_AGENT);
         var upstream = new DefaultDataSource.Factory(this, http);
         var resolving = new ResolvingDataSource.Factory(upstream, spec -> {
             String u = spec.uri.toString();
@@ -85,10 +124,10 @@ public final class PlaybackService extends MediaSessionService {
         var allocator = new DefaultAllocator(true, 32 * 1024);
         var buffers = new DefaultLoadControl.Builder()
             .setAllocator(allocator)
-            .setBufferDurationsMs(15000, 90000, 1500, 5000)
+            .setBufferDurationsMs(30_000, 60_000, 1_000, 2_500)
             .setTargetBufferBytes(4 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(0, false).build();
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(15_000, false).build();
         var trackSelector = new DefaultTrackSelector(this);
         trackSelector.setParameters(trackSelector.buildUponParameters()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
@@ -103,28 +142,52 @@ public final class PlaybackService extends MediaSessionService {
         player.setWakeMode(C.WAKE_MODE_NETWORK);
         player.addListener(new Player.Listener() {
             @Override public void onMediaItemTransition(MediaItem item, int reason) {
-                generation++; retries = 0;
+                generation++; retries = 0; stallRecoveries = 0;
+                cancelBufferWatchdog();
                 updateAbLoop(-1, -1);
                 warmNext();
             }
             @Override public void onPlayerError(PlaybackException error) {
+                cancelBufferWatchdog();
                 final int token = ++generation;
                 final int index = player.getCurrentMediaItemIndex();
-                final long position = player.getCurrentPosition();
-                if (++retries > 3) { player.pause(); return; }
-                long delay = (1L << retries) * 1000L;
+                final long position = Math.max(0L, player.getCurrentPosition());
+                final MediaItem cur = player.getCurrentMediaItem();
+                final String failedId = cur != null ? cur.mediaId : null;
+                if (++retries > 4) { player.pause(); return; }
+                long delay = (1L << (retries - 1)) * 1000L; // 1s, 2s, 4s, 8s
                 handler.postDelayed(() -> {
                     if (token != generation || !player.getPlayWhenReady()) return;
-                    Extractor.invalidate();
+                    if (failedId != null) Extractor.invalidate(failedId);
+                    else Extractor.invalidate();
                     player.seekTo(index, position);
                     player.prepare();
                 }, delay);
             }
+            @Override public void onIsPlayingChanged(boolean isPlaying) {
+                if (isPlaying) {
+                    retries = 0;
+                    stallRecoveries = 0;
+                    cancelBufferWatchdog();
+                }
+            }
             @Override public void onPlayWhenReadyChanged(boolean ready, int reason) {
-                if (!ready) generation++;
+                if (!ready) {
+                    generation++;
+                    cancelBufferWatchdog();
+                } else if (player.getPlaybackState() == Player.STATE_BUFFERING) {
+                    armBufferWatchdog();
+                }
             }
             @Override public void onPlaybackStateChanged(int state) {
-                if (state == Player.STATE_ENDED) {
+                if (state == Player.STATE_BUFFERING) {
+                    armBufferWatchdog();
+                } else {
+                    cancelBufferWatchdog();
+                }
+                if (state == Player.STATE_READY) {
+                    warmNext();
+                } else if (state == Player.STATE_ENDED) {
                     if (abStartMs >= 0 && abEndMs > abStartMs + 200) {
                         player.seekTo(abStartMs);
                         player.play();
@@ -190,11 +253,13 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private void warmNext() {
-        if (prefetch != null) prefetch.cancel(true);
         int next = player.getNextMediaItemIndex();
         if (next == C.INDEX_UNSET) return;
         String url = player.getMediaItemAt(next).mediaId;
         if (url.startsWith("content://") || url.startsWith("file://")) return;
+        if (url.equals(lastWarmedUrl)) return;
+        lastWarmedUrl = url;
+        if (prefetch != null) prefetch.cancel(true);
         prefetch = worker.submit(() -> {
             try { Extractor.resolve(url); } catch (Exception ignored) { }
         });

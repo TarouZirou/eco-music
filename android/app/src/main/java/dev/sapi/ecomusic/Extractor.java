@@ -720,6 +720,11 @@ public final class Extractor {
         synchronized (CACHE) { CACHE.clear(); }
     }
 
+    public static void invalidate(String key) {
+        if (key == null) return;
+        synchronized (CACHE) { CACHE.remove(key); }
+    }
+
     public static Uri resolve(String value) throws IOException {
         if (value == null) throw new IOException("Empty media URI");
         if (value.startsWith("content://") || value.startsWith("file://")) {
@@ -752,7 +757,7 @@ public final class Extractor {
             for (AudioStream a : StreamInfo.getInfo(svc, targetUrl).getAudioStreams()) {
                 if (!a.isUrl() || a.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
                 int rate = a.getAverageBitrate();
-                int score = rate > 0 && rate <= 128 ? 10000 + rate : (rate > 128 ? -rate : -10000);
+                int score = rate > 0 && rate <= 160 ? 10000 + rate : (rate > 160 ? 5000 - rate : -10000);
                 if (score > bestScore) { best = a; bestScore = score; }
             }
             if (best == null) throw new IOException("No compatible audio stream");

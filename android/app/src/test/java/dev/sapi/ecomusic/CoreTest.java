@@ -129,4 +129,21 @@ public class CoreTest {
         assertEquals(4, result.size());
         assertEquals(List.of("A", "B", "A", "C"), input);
     }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    @Test public void chunkedHttpRangeHelpersParseAndClampCorrectly() {
+        assertEquals(3842190L, ChunkedHttpDataSource.parseClen(
+            "https://rr1---sn.googlevideo.com/videoplayback?expire=1799999999&clen=3842190&itag=251"));
+        assertEquals(-1L, ChunkedHttpDataSource.parseClen("https://example.com/audio.opus"));
+
+        assertEquals(3842190L, ChunkedHttpDataSource.parseTotalFromContentRange("bytes 0-524287/3842190"));
+        assertEquals(3842190L, ChunkedHttpDataSource.parseTotalFromContentRange("bytes */3842190"));
+        assertEquals(-1L, ChunkedHttpDataSource.parseTotalFromContentRange("bytes 0-524287/*"));
+        assertEquals(524288L, ChunkedHttpDataSource.parseSpanFromContentRange("bytes 0-524287/3842190"));
+
+        long chunk = ChunkedHttpDataSource.DEFAULT_CHUNK_BYTES;
+        assertEquals(chunk - 1L, ChunkedHttpDataSource.computeChunkEnd(0L, chunk, -1L, 3842190L));
+        assertEquals(3842189L, ChunkedHttpDataSource.computeChunkEnd(3800000L, chunk, -1L, 3842190L));
+        assertEquals(16383L, ChunkedHttpDataSource.computeChunkEnd(0L, chunk, 16384L, 3842190L));
+    }
 }
