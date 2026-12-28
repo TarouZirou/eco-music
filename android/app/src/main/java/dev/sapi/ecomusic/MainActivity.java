@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -605,10 +606,23 @@ public final class MainActivity extends Activity {
         SetExpr expr;
         try {
             expr = SetExpr.parse(raw);
-        } catch (Exception e) {
-            setStatus(StatusKind.RAW, tr().errInvalidInput);
-            return;
+        } catch (Exception firstErr) {
+            String extracted = Urls.extractFirstUrl(raw);
+            if (extracted != null) {
+                try {
+                    expr = SetExpr.parse(extracted);
+                    raw = extracted;
+                    setUrlQuietly(extracted);
+                } catch (Exception secondErr) {
+                    setStatus(StatusKind.RAW, tr().errInvalidInput);
+                    return;
+                }
+            } else {
+                setStatus(StatusKind.RAW, tr().errInvalidInput);
+                return;
+            }
         }
+        final String loadInput = raw;
         autoplayAfterLoad = autoplay || expr.isSingleTrack();
         busy = true;
         loadingMore = false;
@@ -622,7 +636,7 @@ public final class MainActivity extends Activity {
 
         worker.submit(() -> {
             try {
-                Extractor.LoadedSource result = Extractor.loadSource(getApplicationContext(), raw);
+                Extractor.LoadedSource result = Extractor.loadSource(getApplicationContext(), loadInput);
                 runOnUiThread(() -> {
                     if (isDestroyed() || token != loadGeneration) return;
                     tracks.clear();
@@ -643,6 +657,7 @@ public final class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
+                Log.w("EcoMusic", "loadSource failed for " + loadInput, e);
                 runOnUiThread(() -> {
                     if (isDestroyed() || token != loadGeneration) return;
                     busy = false;

@@ -271,6 +271,10 @@ public final class Extractor {
                 try {
                     StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, input.canonical);
                     if (info.getName() != null && !info.getName().isEmpty()) title = info.getName();
+                    Uri audioUri = pickBestAudioUri(info);
+                    if (audioUri != null) {
+                        synchronized (CACHE) { CACHE.put(input.canonical, new Entry(audioUri)); }
+                    }
                 } catch (Exception ignored) { }
                 Track t = new Track(title, input.canonical);
                 return new LoadedSource(title, input.canonical, Collections.singletonList(t), true, null, 1);
@@ -330,28 +334,43 @@ public final class Extractor {
 
     private static LoadedSource loadRemote(Urls.ParsedInput input) throws Exception {
         StreamingService svc = serviceForUrl(input.canonical);
-        if (svc != null) {
-            if (!input.likelySingle) {
-                try {
-                    PlaylistInfo info = PlaylistInfo.getInfo(svc, input.canonical);
-                    List<Track> all = new ArrayList<>();
-                    for (StreamInfoItem item : info.getRelatedItems()) {
-                        if (isUnavailableTitle(item.getName())) continue;
-                        String thumb = item.getThumbnails().isEmpty() ? null : item.getThumbnails().get(0).getUrl();
-                        all.add(new Track(item.getName(), item.getUrl(), "", "", (int) Math.max(0, item.getDuration()), thumb));
-                    }
-                    if (!all.isEmpty()) {
-                        return buildBufferedSource(info.getName(), input.canonical, all, false);
-                    }
-                } catch (Exception ignored) { }
+        if (svc == ServiceList.SoundCloud) {
+            try {
+                return loadViaNewPipe(svc, input);
+            } catch (Exception npErr) {
+                return ExternalSources.loadSoundCloud(input);
             }
-            StreamInfo s = StreamInfo.getInfo(svc, input.canonical);
-            String title = s.getName() != null && !s.getName().isEmpty() ? s.getName() : input.canonical;
-            String thumb = s.getThumbnails().isEmpty() ? null : s.getThumbnails().get(0).getUrl();
-            Track t = new Track(title, input.canonical, "", "", (int) Math.max(0, s.getDuration()), thumb);
-            return new LoadedSource(title, input.canonical, Collections.singletonList(t), true, null, 1);
+        }
+        if (svc != null) {
+            return loadViaNewPipe(svc, input);
         }
         throw new IOException("Unsupported remote site on Android");
+    }
+
+    private static LoadedSource loadViaNewPipe(StreamingService svc, Urls.ParsedInput input) throws Exception {
+        if (!input.likelySingle) {
+            try {
+                PlaylistInfo info = PlaylistInfo.getInfo(svc, input.canonical);
+                List<Track> all = new ArrayList<>();
+                for (StreamInfoItem item : info.getRelatedItems()) {
+                    if (isUnavailableTitle(item.getName())) continue;
+                    String thumb = item.getThumbnails().isEmpty() ? null : item.getThumbnails().get(0).getUrl();
+                    all.add(new Track(item.getName(), item.getUrl(), "", "", (int) Math.max(0, item.getDuration()), thumb));
+                }
+                if (!all.isEmpty()) {
+                    String plName = info.getName();
+                    if (plName == null || plName.trim().isEmpty()) {
+                        plName = svc == ServiceList.Bandcamp ? "Bandcamp Album" : "Playlist";
+                    }
+                    return buildBufferedSource(plName, input.canonical, all, false);
+                }
+            } catch (Exception ignored) { }
+        }
+        StreamInfo s = StreamInfo.getInfo(svc, input.canonical);
+        String title = s.getName() != null && !s.getName().isEmpty() ? s.getName() : input.canonical;
+        String thumb = s.getThumbnails().isEmpty() ? null : s.getThumbnails().get(0).getUrl();
+        Track t = new Track(title, input.canonical, "", "", (int) Math.max(0, s.getDuration()), thumb);
+        return new LoadedSource(title, input.canonical, Collections.singletonList(t), true, null, 1);
     }
 
     private static StreamingService serviceForUrl(String url) {
@@ -485,26 +504,58 @@ public final class Extractor {
                 }
             }
 
-            AudioStream best = null;
-            int bestScore = Integer.MIN_VALUE;
-            for (AudioStream a : StreamInfo.getInfo(svc, targetUrl).getAudioStreams()) {
-                if (!a.isUrl() || a.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
-                int rate = a.getAverageBitrate();
-                int score = rate > 0 && rate <= 160 ? 10000 + rate : (rate > 160 ? 5000 - rate : -10000);
-                AudioTrackType trackType = a.getAudioTrackType();
-                if (trackType == AudioTrackType.DUBBED || trackType == AudioTrackType.DESCRIPTIVE) {
-                    score -= 2000;
+            Uri uri = null;
+            try {
+                uri = pickBestAudioUri(StreamInfo.getInfo(svc, targetUrl));
+            } catch (Exception npErr) {
+                if (svc == ServiceList.SoundCloud) {
+                    uri = resolveSoundCloudFallback(targetUrl);
+                } else {
+                    throw npErr;
                 }
-                if (score > bestScore) { best = a; bestScore = score; }
             }
-            if (best == null) throw new IOException("No compatible audio stream");
-            Uri uri = Uri.parse(best.getContent());
+            if (uri == null && svc == ServiceList.SoundCloud) {
+                uri = resolveSoundCloudFallback(targetUrl);
+            }
+            if (uri == null) throw new IOException("No compatible audio stream");
             if (!"https".equals(uri.getScheme())) throw new IOException("Unsafe audio stream URL");
             synchronized (CACHE) { CACHE.put(value, new Entry(uri)); }
             return uri;
         } catch (Exception e) {
             throw new IOException("Audio stream resolution failed", e);
         }
+    }
+
+    private static Uri resolveSoundCloudFallback(String trackUrl) throws Exception {
+        try {
+            return Uri.parse(ExternalSources.resolveSoundCloudStreamUrl(trackUrl));
+        } catch (Exception progressiveMissing) {
+            // SoundCloud HLS-only tracks fall back to matching progressive audio on YouTube
+            Track meta = ExternalSources.resolveSoundCloudMeta(trackUrl);
+            String searchUri = Track.fromSearch(meta.artist, meta.searchTitle, meta.title, meta.expectedDurationSecs, null).url;
+            String ytUrl = resolveBestYoutubeFromSearch(searchUri);
+            Uri ytAudio = pickBestAudioUri(StreamInfo.getInfo(ServiceList.YouTube, ytUrl));
+            if (ytAudio != null) return ytAudio;
+            throw progressiveMissing;
+        }
+    }
+
+    private static Uri pickBestAudioUri(StreamInfo info) {
+        AudioStream best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (AudioStream a : info.getAudioStreams()) {
+            if (!a.isUrl() || a.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
+            int rate = a.getAverageBitrate();
+            int score = rate > 0 && rate <= 160 ? 10000 + rate : (rate > 160 ? 5000 - rate : -10000);
+            AudioTrackType trackType = a.getAudioTrackType();
+            if (trackType == AudioTrackType.DUBBED || trackType == AudioTrackType.DESCRIPTIVE) {
+                score -= 2000;
+            }
+            if (score > bestScore) { best = a; bestScore = score; }
+        }
+        if (best == null || best.getContent() == null) return null;
+        Uri uri = Uri.parse(best.getContent());
+        return "https".equals(uri.getScheme()) ? uri : null;
     }
 
     private static String resolveBestYoutubeFromSearch(String searchUri) throws Exception {

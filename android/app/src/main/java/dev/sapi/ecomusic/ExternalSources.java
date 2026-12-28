@@ -4,17 +4,21 @@ import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import okhttp3.MediaType;
 import okhttp3.Request;
+import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Public metadata loaders for external streaming catalogs (Spotify Embed + Pathfinder pagination,
- * Apple Music JSON-LD) extracted from {@link Extractor}.
+ * Public metadata loaders for external streaming catalogs:
+ * Spotify (Embed + Pathfinder POST pagination), Apple Music (JSON-LD incl. MusicComposition),
+ * and SoundCloud (API v2 fallback when NewPipeExtractor client_id extraction breaks).
  */
 final class ExternalSources {
     private static final String SPOTIFY_PATHFINDER_URL = "https://api-partner.spotify.com/pathfinder/v2/query";
@@ -22,6 +26,9 @@ final class ExternalSources {
         "73a3b3470804983e4d55d83cd6cc99715019228fd999d51429cc69473a18789d";
     private static final String BROWSER_UA =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private static final MediaType JSON_MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
+
+    private static volatile String cachedSoundCloudClientId = null;
 
     private ExternalSources() {}
 
@@ -39,7 +46,17 @@ final class ExternalSources {
         }
     }
 
-    // ---- Spotify (Public Embed + Unlimited Pathfinder Playlist Pagination) ----
+    static final class ParsedCollection {
+        final String title;
+        final List<Extractor.Track> tracks;
+
+        ParsedCollection(String title, List<Extractor.Track> tracks) {
+            this.title = title;
+            this.tracks = tracks;
+        }
+    }
+
+    // ---- Spotify (Public Embed + Unlimited Pathfinder POST Pagination) ----
 
     static Extractor.LoadedSource loadSpotify(Urls.ParsedInput input) throws Exception {
         String k = input.kind == Urls.InputKind.SPOTIFY_TRACK ? "track"
@@ -142,16 +159,17 @@ final class ExternalSources {
             .put("enableWatchFeedEntrypoint", false);
         JSONObject extensions = new JSONObject().put("persistedQuery",
             new JSONObject().put("version", 1).put("sha256Hash", SPOTIFY_FETCH_PLAYLIST_HASH));
-        String url = SPOTIFY_PATHFINDER_URL
-            + "?operationName=fetchPlaylist"
-            + "&variables=" + enc(variables.toString())
-            + "&extensions=" + enc(extensions.toString());
+        JSONObject payload = new JSONObject()
+            .put("operationName", "fetchPlaylist")
+            .put("variables", variables)
+            .put("extensions", extensions);
 
         Request req = new Request.Builder()
-            .url(url)
+            .url(SPOTIFY_PATHFINDER_URL)
             .header("Authorization", "Bearer " + token)
             .header("Accept", "application/json")
             .header("User-Agent", BROWSER_UA)
+            .post(RequestBody.create(payload.toString(), JSON_MEDIA_TYPE))
             .build();
         try (Response res = EcoApp.httpClient().newCall(req).execute()) {
             if (!res.isSuccessful() || res.body() == null) throw new IOException("Spotify API HTTP " + res.code());
@@ -212,13 +230,19 @@ final class ExternalSources {
         return new JSONObject(html.substring(start + 1, end));
     }
 
-    // ---- Apple Music (JSON-LD public metadata) ----
+    // ---- Apple Music (JSON-LD public metadata, including MusicComposition single songs) ----
 
     static Extractor.LoadedSource loadAppleMusic(Urls.ParsedInput input) throws Exception {
         String html = fetchPublicHtml(input.canonical);
+        ParsedCollection parsed = parseAppleMusicHtml(html, input.songId);
+        if (parsed.tracks.isEmpty()) throw new IOException("No Apple Music tracks found");
+        return Extractor.buildBufferedSource(parsed.title, input.canonical, parsed.tracks, input.isSingleTrack());
+    }
+
+    static ParsedCollection parseAppleMusicHtml(String html, String songId) {
         Pattern p = Pattern.compile("<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>",
             Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
-        Matcher m = p.matcher(html);
+        Matcher m = p.matcher(html == null ? "" : html);
         String title = "Apple Music";
         List<Extractor.Track> tracks = new ArrayList<>();
         while (m.find()) {
@@ -227,20 +251,47 @@ final class ExternalSources {
             try {
                 JSONObject obj = new JSONObject(jsonStr.trim());
                 String type = obj.optString("@type", "");
-                if (!("MusicAlbum".equals(type) || "MusicPlaylist".equals(type) || "MusicRecording".equals(type))) continue;
+                // Single songs (/song/... and /album/...?i=...) wrap MusicRecording inside MusicComposition.audio
+                if ("MusicComposition".equals(type)) {
+                    JSONObject audioObj = obj.optJSONObject("audio");
+                    if (audioObj != null && "MusicRecording".equals(audioObj.optString("@type", ""))) {
+                        String fallbackImg = obj.optString("image", "");
+                        String fallbackDur = obj.optString("timeRequired", "");
+                        obj = audioObj;
+                        type = "MusicRecording";
+                        if (obj.optString("image", "").isEmpty() && !fallbackImg.isEmpty()) {
+                            obj.put("image", fallbackImg);
+                        }
+                        if (obj.optString("duration", "").isEmpty() && !fallbackDur.isEmpty()) {
+                            obj.put("duration", fallbackDur);
+                        }
+                    } else {
+                        type = "MusicRecording";
+                    }
+                }
+                if (!("MusicAlbum".equals(type) || "MusicPlaylist".equals(type) || "MusicRecording".equals(type))) {
+                    continue;
+                }
                 String name = obj.optString("name", "").trim();
                 if (!name.isEmpty()) title = name;
                 String cover = obj.optString("image", "");
                 if (!Urls.isSafeHttpsUrl(cover)) cover = null;
                 String defaultArtist = extractLdArtist(obj);
+                if (defaultArtist.isEmpty()) {
+                    JSONObject inAlbum = obj.optJSONObject("inAlbum");
+                    if (inAlbum != null) defaultArtist = extractLdArtist(inAlbum);
+                }
                 JSONArray arr = obj.optJSONArray("track");
+                if (arr == null || arr.length() == 0) {
+                    arr = obj.optJSONArray("tracks");
+                }
                 if (arr != null && arr.length() > 0) {
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject t = arr.optJSONObject(i);
                         if (t == null) continue;
-                        if (input.songId != null) {
+                        if (songId != null) {
                             String tu = t.optString("url", "");
-                            if (!tu.isEmpty() && !tu.contains(input.songId)) continue;
+                            if (!tu.isEmpty() && !tu.contains(songId)) continue;
                         }
                         String tn = t.optString("name", "").trim();
                         if (tn.isEmpty() || Extractor.isUnavailableTitle(tn)) continue;
@@ -251,12 +302,12 @@ final class ExternalSources {
                     }
                 } else if ("MusicRecording".equals(type) && !name.isEmpty()) {
                     String disp = defaultArtist.isEmpty() ? name : (defaultArtist + " - " + name);
-                    tracks.add(Extractor.Track.fromSearch(defaultArtist, name, disp, parseIsoDuration(obj.optString("duration", "")), cover));
+                    String durIso = obj.optString("duration", obj.optString("timeRequired", ""));
+                    tracks.add(Extractor.Track.fromSearch(defaultArtist, name, disp, parseIsoDuration(durIso), cover));
                 }
             } catch (Exception ignored) { }
         }
-        if (tracks.isEmpty()) throw new IOException("No Apple Music tracks found");
-        return Extractor.buildBufferedSource(title, input.canonical, tracks, input.isSingleTrack());
+        return new ParsedCollection(title, tracks);
     }
 
     private static String extractLdArtist(JSONObject obj) {
@@ -290,6 +341,175 @@ final class ExternalSources {
             else secs += v;
         }
         return secs;
+    }
+
+    // ---- SoundCloud Direct API v2 Fallback ----
+
+    static Extractor.LoadedSource loadSoundCloud(Urls.ParsedInput input) throws Exception {
+        JSONObject obj = resolveSoundCloudObject(input.canonical);
+        String kind = obj.optString("kind", "");
+        if ("playlist".equals(kind)) {
+            String title = obj.optString("title", "SoundCloud Playlist").trim();
+            if (title.isEmpty()) title = "SoundCloud Playlist";
+            JSONArray arr = obj.optJSONArray("tracks");
+            List<Extractor.Track> tracks = new ArrayList<>();
+            List<Long> missingIds = new ArrayList<>();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject t = arr.optJSONObject(i);
+                    if (t == null) continue;
+                    String tn = t.optString("title", "").trim();
+                    String perm = t.optString("permalink_url", "").trim();
+                    if (!tn.isEmpty() && Urls.isSafeHttpsUrl(perm)) {
+                        tracks.add(soundCloudTrackFromJson(t));
+                    } else if (t.has("id")) {
+                        missingIds.add(t.optLong("id", -1L));
+                    }
+                }
+            }
+            if (!missingIds.isEmpty()) {
+                fetchSoundCloudTracksByIds(missingIds, tracks);
+            }
+            if (tracks.isEmpty()) throw new IOException("No SoundCloud tracks found");
+            return Extractor.buildBufferedSource(title, input.canonical, tracks, false);
+        }
+        if ("track".equals(kind)) {
+            Extractor.Track track = soundCloudTrackFromJson(obj);
+            return new Extractor.LoadedSource(track.title, input.canonical, Collections.singletonList(track), true, null, 1);
+        }
+        throw new IOException("Unsupported SoundCloud resource: " + kind);
+    }
+
+    static Extractor.Track resolveSoundCloudMeta(String trackUrl) throws Exception {
+        JSONObject obj = resolveSoundCloudObject(trackUrl);
+        return soundCloudTrackFromJson(obj);
+    }
+
+    static String resolveSoundCloudStreamUrl(String trackUrl) throws Exception {
+        JSONObject obj = resolveSoundCloudObject(trackUrl);
+        JSONArray transcodings = optPointerArr(obj, "media", "transcodings");
+        if (transcodings == null || transcodings.length() == 0) {
+            throw new IOException("No SoundCloud transcodings available");
+        }
+        String progressiveUrl = null;
+        for (int i = 0; i < transcodings.length(); i++) {
+            JSONObject tc = transcodings.optJSONObject(i);
+            if (tc == null) continue;
+            String proto = optPointerString(tc, "format", "protocol");
+            String u = tc.optString("url", "");
+            if ("progressive".equals(proto) && Urls.isSafeHttpsUrl(u)) {
+                progressiveUrl = u;
+                break;
+            }
+        }
+        if (progressiveUrl == null) {
+            throw new IOException("No progressive SoundCloud stream available");
+        }
+        String cid = getSoundCloudClientId(false);
+        String sep = progressiveUrl.contains("?") ? "&" : "?";
+        String body = fetchJsonWithSoundCloudAuth(progressiveUrl + sep + "client_id=" + cid);
+        String streamUrl = new JSONObject(body).optString("url", "");
+        if (!Urls.isSafeHttpsUrl(streamUrl)) {
+            throw new IOException("Invalid SoundCloud stream URL");
+        }
+        return streamUrl;
+    }
+
+    private static Extractor.Track soundCloudTrackFromJson(JSONObject t) {
+        String title = t.optString("title", "SoundCloud Track").trim();
+        String perm = t.optString("permalink_url", "").trim();
+        String artist = optPointerString(t, "user", "username");
+        if (artist == null) artist = "";
+        int dur = (int) ((t.optLong("duration", 0L) + 500L) / 1000L);
+        String art = t.optString("artwork_url", "");
+        if (!Urls.isSafeHttpsUrl(art)) art = null;
+        String display = artist.isEmpty() || title.toLowerCase().contains(artist.toLowerCase())
+            ? title : (artist + " - " + title);
+        return new Extractor.Track(display, perm, artist, title, dur, art);
+    }
+
+    private static void fetchSoundCloudTracksByIds(List<Long> ids, List<Extractor.Track> out) throws Exception {
+        String cid = getSoundCloudClientId(false);
+        for (int offset = 0; offset < ids.size(); offset += 50) {
+            StringBuilder sb = new StringBuilder();
+            int end = Math.min(ids.size(), offset + 50);
+            for (int i = offset; i < end; i++) {
+                long id = ids.get(i);
+                if (id <= 0) continue;
+                if (sb.length() > 0) sb.append(',');
+                sb.append(id);
+            }
+            if (sb.length() == 0) continue;
+            String url = "https://api-v2.soundcloud.com/tracks?ids=" + sb + "&client_id=" + cid;
+            String body = fetchJsonWithSoundCloudAuth(url);
+            JSONArray arr = new JSONArray(body);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject t = arr.optJSONObject(i);
+                if (t != null && Urls.isSafeHttpsUrl(t.optString("permalink_url", ""))) {
+                    out.add(soundCloudTrackFromJson(t));
+                }
+            }
+        }
+    }
+
+    private static JSONObject resolveSoundCloudObject(String url) throws Exception {
+        String cid = getSoundCloudClientId(false);
+        String api = "https://api-v2.soundcloud.com/resolve?url=" + enc(url) + "&client_id=" + cid;
+        String body = fetchJsonWithSoundCloudAuth(api);
+        return new JSONObject(body);
+    }
+
+    private static String fetchJsonWithSoundCloudAuth(String urlWithClientId) throws IOException {
+        Request req = new Request.Builder()
+            .url(urlWithClientId)
+            .header("User-Agent", BROWSER_UA)
+            .header("Accept", "application/json")
+            .build();
+        try (Response res = EcoApp.httpClient().newCall(req).execute()) {
+            if (res.code() == 401 || res.code() == 403) {
+                String fresh = getSoundCloudClientId(true);
+                String retryUrl = urlWithClientId.replaceAll("client_id=[^&]+", "client_id=" + fresh);
+                Request req2 = new Request.Builder()
+                    .url(retryUrl)
+                    .header("User-Agent", BROWSER_UA)
+                    .header("Accept", "application/json")
+                    .build();
+                try (Response res2 = EcoApp.httpClient().newCall(req2).execute()) {
+                    if (!res2.isSuccessful() || res2.body() == null) {
+                        throw new IOException("SoundCloud API HTTP " + res2.code());
+                    }
+                    return res2.body().string();
+                }
+            }
+            if (!res.isSuccessful() || res.body() == null) {
+                throw new IOException("SoundCloud API HTTP " + res.code());
+            }
+            return res.body().string();
+        }
+    }
+
+    private static String getSoundCloudClientId(boolean forceRefresh) throws IOException {
+        String existing = cachedSoundCloudClientId;
+        if (!forceRefresh && existing != null && !existing.isEmpty()) {
+            return existing;
+        }
+        String html = fetchPublicHtml("https://soundcloud.com");
+        Matcher m = Pattern.compile("https://a-v2\\.sndcdn\\.com/assets/[^\"']+\\.js").matcher(html);
+        List<String> scripts = new ArrayList<>();
+        while (m.find()) scripts.add(m.group());
+        Pattern cidPattern = Pattern.compile("client_id\\s*[:=]\\s*\"([A-Za-z0-9]{20,40})\"");
+        for (int i = scripts.size() - 1; i >= Math.max(0, scripts.size() - 12); i--) {
+            try {
+                String js = fetchPublicHtml(scripts.get(i));
+                Matcher cm = cidPattern.matcher(js);
+                if (cm.find()) {
+                    String found = cm.group(1);
+                    cachedSoundCloudClientId = found;
+                    return found;
+                }
+            } catch (IOException ignored) { }
+        }
+        throw new IOException("SoundCloud client_id unavailable");
     }
 
     // ---- Shared HTTP / JSON helpers ----

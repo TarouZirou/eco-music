@@ -73,7 +73,8 @@ public final class Urls {
 
     private static String id(String value, String key) {
         URI u = URI.create(value.trim());
-        if (!"https".equals(u.getScheme()) || !HOSTS.contains(u.getHost()) || u.getUserInfo() != null
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+        if (!"https".equalsIgnoreCase(u.getScheme()) || !HOSTS.contains(host) || u.getUserInfo() != null
             || (u.getPort() != -1 && u.getPort() != 443)) {
             throw new IllegalArgumentException("YouTube MusicのHTTPS URLを入力してください");
         }
@@ -93,10 +94,28 @@ public final class Urls {
 
     public static String playlist(String value) {
         String id = id(value, "list");
-        if (id.startsWith("RD") || id.startsWith("UL")) {
+        if (isDisallowedAutoList(id)) {
             throw new IllegalArgumentException("ラジオではなく固定の再生リストを選んでください");
         }
         return "https://www.youtube.com/playlist?list=" + id;
+    }
+
+    private static boolean isDisallowedAutoList(String id) {
+        if (id == null) return true;
+        if (id.startsWith("RDCLAK5uy_")) return false; // Public YouTube Music curated playlists
+        return id.startsWith("RD") || id.startsWith("UL");
+    }
+
+    /** Extracts the first HTTPS or local URI token from pasted share text, or null if none found. */
+    public static String extractFirstUrl(String raw) {
+        if (raw == null) return null;
+        for (String tok : raw.trim().split("\\s+")) {
+            String cleaned = tok.replaceAll("^[<(\\[「『\"']+|[>)\\]」』\"'.,;!?]+$", "");
+            if (cleaned.startsWith("https://") || cleaned.startsWith("content://") || cleaned.startsWith("file://")) {
+                return cleaned;
+            }
+        }
+        return null;
     }
 
     public static String videoId(String value) {
@@ -206,7 +225,7 @@ public final class Urls {
             boolean pathIsPlaylist = u.getRawPath() != null && u.getRawPath().startsWith("/playlist");
             if (listIds.size() == 1) {
                 String lid = listIds.get(0);
-                if (lid.matches("[A-Za-z0-9_-]{2,200}") && !lid.startsWith("RD") && !lid.startsWith("UL")) {
+                if (lid.matches("[A-Za-z0-9_-]{2,200}") && !isDisallowedAutoList(lid)) {
                     return new ParsedInput(
                         InputKind.YOUTUBE_PLAYLIST, lid,
                         "https://www.youtube.com/playlist?list=" + lid, null, false

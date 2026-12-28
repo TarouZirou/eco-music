@@ -202,4 +202,37 @@ public class CoreTest {
         TrackFilter.Result bad = TrackFilter.apply(list, "[unclosed", false);
         assertTrue(bad.hasError());
     }
+
+    @Test public void extractsUrlsFromShareTextAndAllowsCuratedYtMusicLists() {
+        assertEquals("https://youtu.be/dQw4w9WgXcQ?si=abc",
+            Urls.extractFirstUrl("Rick Astley - Never Gonna Give You Up https://youtu.be/dQw4w9WgXcQ?si=abc"));
+        assertEquals("https://www.youtube.com/playlist?list=RDCLAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY",
+            Urls.playlist("https://music.youtube.com/playlist?list=RDCLAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY"));
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Urls.track("HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ"));
+    }
+
+    @Test public void appleMusicParserHandlesMusicCompositionSingleSongs() {
+        String html = "<script type=\"application/ld+json\">"
+            + "{\"@type\":\"MusicComposition\",\"name\":\"Speak to Me\",\"timeRequired\":\"PT1M4S\","
+            + "\"image\":\"https://is1-ssl.mzstatic.com/img.jpg\","
+            + "\"audio\":{\"@type\":\"MusicRecording\",\"name\":\"Speak to Me\",\"duration\":\"PT1M4S\","
+            + "\"byArtist\":[{\"@type\":\"MusicGroup\",\"name\":\"Pink Floyd\"}]}}"
+            + "</script>";
+        ExternalSources.ParsedCollection parsed = ExternalSources.parseAppleMusicHtml(html, "1065973702");
+        assertEquals("Speak to Me", parsed.title);
+        assertEquals(1, parsed.tracks.size());
+        assertEquals("Pink Floyd - Speak to Me", parsed.tracks.get(0).title);
+        assertEquals(64, parsed.tracks.get(0).expectedDurationSecs);
+
+        String albumHtml = "<script type=\"application/ld+json\">"
+            + "{\"@type\":\"MusicAlbum\",\"name\":\"Dark Side\",\"byArtist\":[{\"name\":\"Pink Floyd\"}],"
+            + "\"tracks\":[{\"@type\":\"MusicRecording\",\"name\":\"Time\",\"duration\":\"PT6M53S\"}]}"
+            + "</script>";
+        ExternalSources.ParsedCollection album = ExternalSources.parseAppleMusicHtml(albumHtml, null);
+        assertEquals("Dark Side", album.title);
+        assertEquals(1, album.tracks.size());
+        assertEquals("Pink Floyd - Time", album.tracks.get(0).title);
+        assertEquals(413, album.tracks.get(0).expectedDurationSecs);
+    }
 }
