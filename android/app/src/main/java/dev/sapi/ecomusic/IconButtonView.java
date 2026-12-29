@@ -8,7 +8,8 @@ import android.view.View;
 
 /**
  * Crisp retro bevel icon button drawing transport/shuffle/repeat/volume symbols directly on Canvas.
- * Guarantees distinct Play (▶) vs Play/Pause (▶❚❚ / ❚❚) symbols and zero missing-glyph boxes.
+ * Guarantees distinct Play (▶) vs Play/Pause (▶❚❚ / ❚❚) symbols, visible focus ring, pressed feedback,
+ * and WCAG AA contrast.
  */
 public final class IconButtonView extends View {
     public enum Icon {
@@ -17,13 +18,16 @@ public final class IconButtonView extends View {
         VOL_HIGH, VOL_MUTE
     }
 
-    private static final int BG_NORMAL = 0xFF23302A;
-    private static final int BG_ACTIVE = 0xFF1A3A2C;
-    private static final int BEVEL_LIGHT = 0xFF4C6358;
-    private static final int BEVEL_DARK = 0xFF0C120F;
-    private static final int FG_NORMAL = 0xFFE2F2E6;
+    private static final int BG_NORMAL = 0xFF1F2C26;
+    private static final int BG_PRESSED = 0xFF15201B;
+    private static final int BG_ACTIVE = 0xFF173628;
+    private static final int BG_DISABLED = 0xFF151D19;
+    private static final int BEVEL_LIGHT = 0xFF476054;
+    private static final int BEVEL_DARK = 0xFF0A100D;
+    private static final int FG_NORMAL = 0xFFEAF7EE;
     private static final int FG_ACTIVE = 0xFF4EE068;
-    private static final int FG_DISABLED = 0xFF5D7066;
+    private static final int FG_DISABLED = 0xFF5A6D63;
+    private static final int FOCUS_RING = 0xFF4EE068;
 
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -51,8 +55,15 @@ public final class IconButtonView extends View {
     public void setActive(boolean active) {
         if (this.active != active) {
             this.active = active;
+            setSelected(active);
             invalidate();
         }
+    }
+
+    @Override
+    protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        invalidate();
     }
 
     @Override
@@ -60,10 +71,13 @@ public final class IconButtonView extends View {
         float d = getResources().getDisplayMetrics().density;
         float w = getWidth();
         float h = getHeight();
-        boolean sunken = active || isPressed();
+        boolean enabled = isEnabled();
+        boolean pressed = enabled && isPressed();
+        boolean sunken = enabled && (active || pressed);
 
         // Background + retro 1.5dp bevel
-        fillPaint.setColor(sunken ? BG_ACTIVE : BG_NORMAL);
+        int bg = !enabled ? BG_DISABLED : (pressed ? BG_PRESSED : (active ? BG_ACTIVE : BG_NORMAL));
+        fillPaint.setColor(bg);
         c.drawRect(0, 0, w, h, fillPaint);
 
         float b = Math.max(1f, d * 1.5f);
@@ -76,14 +90,22 @@ public final class IconButtonView extends View {
         c.drawRect(0, h - b, w, h, fillPaint);
         c.drawRect(w - b, 0, w, h, fillPaint);
 
-        int fg = !isEnabled() ? FG_DISABLED : (active ? FG_ACTIVE : FG_NORMAL);
+        // Visible keyboard/D-pad focus indicator inside bevel
+        if (enabled && isFocused()) {
+            strokePaint.setColor(FOCUS_RING);
+            strokePaint.setStrokeWidth(Math.max(1.5f, d * 1.5f));
+            float inset = b + d * 1.5f;
+            c.drawRect(inset, inset, w - inset, h - inset, strokePaint);
+        }
+
+        int fg = !enabled ? FG_DISABLED : (active ? FG_ACTIVE : FG_NORMAL);
         fillPaint.setColor(fg);
         strokePaint.setColor(fg);
         strokePaint.setStrokeWidth(Math.max(1.5f, d * 1.8f));
 
         float cx = w * 0.5f + (sunken ? d * 0.5f : 0f);
-        float cy = h * 0.5f + (sunken ? d * 0.5f : 0f) - (active ? d : 0f);
-        float u = Math.min(w, h) * 0.042f; // unit scale (~1.5dp on 36dp button)
+        float cy = h * 0.5f + (sunken ? d * 0.5f : 0f) - (active && enabled ? d * 1.5f : 0f);
+        float u = Math.min(w, h) * 0.036f;
 
         switch (icon) {
             case PLAY:
@@ -166,9 +188,9 @@ public final class IconButtonView extends View {
                 break;
         }
 
-        if (active && isEnabled()) {
+        if (active && enabled) {
             fillPaint.setColor(FG_ACTIVE);
-            c.drawRect(w * 0.5f - d * 3f, h - d * 3.5f, w * 0.5f + d * 3f, h - d * 2f, fillPaint);
+            c.drawRect(w * 0.5f - d * 4f, h - d * 4.5f, w * 0.5f + d * 4f, h - d * 2.5f, fillPaint);
         }
     }
 

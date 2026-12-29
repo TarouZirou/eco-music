@@ -20,12 +20,19 @@ pub mod palette {
 	pub const HEADER_FG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 	pub const WELL_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 	pub const WELL_ALT: Color32 = Color32::from_rgb(0xF3, 0xF2, 0xEE);
+	pub const WELL_HOVER: Color32 = Color32::from_rgb(0xE6, 0xEE, 0xF8);
+	pub const WELL_PLAYING: Color32 = Color32::from_rgb(0xE4, 0xF4, 0xE8);
 	pub const SEL_BG: Color32 = Color32::from_rgb(0x0A, 0x24, 0x6A);
 	pub const SEL_FG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
 	pub const TEXT: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
-	pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x4A, 0x4A, 0x4A);
-	pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x7A, 0x78, 0x74);
+	pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x3A, 0x38, 0x34);
+	pub const TEXT_HINT: Color32 = Color32::from_rgb(0x52, 0x50, 0x4C);
+	pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x74, 0x72, 0x6E);
+	pub const TEXT_ERROR: Color32 = Color32::from_rgb(0x9E, 0x11, 0x11);
+	pub const PLAYING_ACCENT: Color32 = Color32::from_rgb(0x13, 0x6F, 0x32);
+	pub const FOCUS_RING: Color32 = Color32::from_rgb(0x0A, 0x24, 0x6A);
+	pub const FOCUS_RING_ON_DARK: Color32 = Color32::from_rgb(0x4E, 0xE0, 0x68);
 
 	pub const BEVEL_LIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 	pub const BEVEL_INNER_LIGHT: Color32 = Color32::from_rgb(0xE8, 0xE5, 0xDF);
@@ -34,12 +41,13 @@ pub mod palette {
 
 	/// XMMS / クラシック音声プレーヤー風 LCD 表示部
 	pub const LCD_BG: Color32 = Color32::from_rgb(0x14, 0x1B, 0x16);
-	pub const LCD_TEXT: Color32 = Color32::from_rgb(0xE2, 0xF2, 0xE6);
+	pub const LCD_TEXT: Color32 = Color32::from_rgb(0xEA, 0xF7, 0xEE);
 	pub const LCD_GREEN: Color32 = Color32::from_rgb(0x4E, 0xE0, 0x68);
 	pub const LCD_DIM: Color32 = Color32::from_rgb(0x2A, 0x3E, 0x30);
-	/// A-B 区間リピート用マーカー（始点: 赤、終点: 青）
-	pub const AB_START: Color32 = Color32::from_rgb(0xEE, 0x32, 0x32);
-	pub const AB_END: Color32 = Color32::from_rgb(0x32, 0x82, 0xFF);
+	pub const LCD_ICON_IDLE: Color32 = Color32::from_rgb(0x42, 0x63, 0x4C);
+	/// A-B 区間リピート用マーカー（始点: 赤、終点: 青 — LCD 背景に対して WCAG AA > 5:1）
+	pub const AB_START: Color32 = Color32::from_rgb(0xFF, 0x52, 0x52);
+	pub const AB_END: Color32 = Color32::from_rgb(0x5A, 0xA0, 0xFF);
 	pub const AB_RANGE_DIM: Color32 = Color32::from_rgb(0x30, 0x56, 0x46);
 }
 
@@ -175,6 +183,27 @@ pub fn paint_thin_sunken(painter: &Painter, rect: Rect, fill: Color32) {
 	}
 }
 
+/// クラシック 1px 点線フォーカス枠（キーボード操作時の視認性を確保、CPU 矩形高速経路に完全適合）。
+pub fn paint_focus_rect(painter: &Painter, rect: Rect, color: Color32) {
+	let r = snap_rect(rect);
+	let (x0, y0, x1, y1) = (r.min.x, r.min.y, r.max.x, r.max.y);
+	if x1 - x0 < 4.0 || y1 - y0 < 4.0 {
+		return;
+	}
+	let mut x = x0;
+	while x < x1 {
+		fill_px(painter, x, y0, (x + 1.0).min(x1), y0 + 1.0, color);
+		fill_px(painter, x, y1 - 1.0, (x + 1.0).min(x1), y1, color);
+		x += 2.0;
+	}
+	let mut y = y0 + 2.0;
+	while y < y1 - 1.0 {
+		fill_px(painter, x0, y, x0 + 1.0, (y + 1.0).min(y1), color);
+		fill_px(painter, x1 - 1.0, y, x1, (y + 1.0).min(y1), color);
+		y += 2.0;
+	}
+}
+
 /// 2px 立体水平セパレータ（上 1px 影・下 1px ハイライト）。
 pub fn etched_separator(ui: &mut Ui) {
 	let width = ui.available_width().max(1.0);
@@ -192,18 +221,34 @@ pub fn etched_separator(ui: &mut Ui) {
 	);
 }
 
-/// クラシック 3D ベベル付きプッシュボタン（押下時に凹み＋文字が +1px 沈む）。
+/// 2px 立体垂直セパレータ（左 1px 影・右 1px ハイライト、ツールバーグループ区切り用）。
+pub fn etched_vseparator(ui: &mut Ui, height: f32) {
+	let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, height), Sense::hover());
+	let r = snap_rect(rect);
+	let x = (r.center().x - 1.0).floor();
+	let y0 = r.min.y + 2.0;
+	let y1 = (r.max.y - 2.0).max(y0 + 1.0);
+	fill_px(ui.painter(), x, y0, x + 1.0, y1, palette::BEVEL_SHADOW);
+	fill_px(ui.painter(), x + 1.0, y0, x + 2.0, y1, palette::BEVEL_LIGHT);
+}
+
+/// クラシック 3D ベベル付きプッシュボタン（押下時に凹み＋文字が +1px 沈む、フォーカス枠＆ポインタ対応）。
 pub fn bevel_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
 	let text = text.into();
-	let padding = Vec2::new(9.0, 3.0);
+	let padding = Vec2::new(10.0, 4.0);
 	let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
 	let desired = Vec2::new(
-		(galley.size().x + padding.x * 2.0).ceil().max(28.0),
-		(galley.size().y + padding.y * 2.0).ceil().max(22.0),
+		(galley.size().x + padding.x * 2.0).ceil().max(32.0),
+		(galley.size().y + padding.y * 2.0).ceil().max(26.0),
 	);
 	let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+	let enabled = ui.is_enabled();
+	let response = if enabled {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	if ui.is_rect_visible(rect) {
-		let enabled = ui.is_enabled();
 		let pressed = enabled && response.is_pointer_button_down_on();
 		let hovered = enabled && response.hovered();
 		let fill = if pressed {
@@ -226,6 +271,9 @@ pub fn bevel_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
 		);
 		if enabled {
 			ui.painter().galley(text_pos, galley, palette::TEXT);
+			if response.has_focus() {
+				paint_focus_rect(ui.painter(), r.shrink(3.0), palette::FOCUS_RING);
+			}
 		} else {
 			// クラシック Motif / GTK1 風エッチング無効文字（+1px 白影＋灰文字）
 			ui.painter()
@@ -269,7 +317,12 @@ pub fn lcd_seek_bar(
 	} else {
 		Sense::hover()
 	};
-	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 14.0), sense);
+	let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 16.0), sense);
+	let response = if can_seek && duration > 0.5 {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	let r = snap_rect(rect);
 	let inner_x0 = r.min.x + 2.0;
 	let inner_x1 = (r.max.x - 2.0).max(inner_x0 + 1.0);
@@ -460,13 +513,30 @@ pub fn lcd_seek_bar(
 		fill_px(p, bx - 2.0, r.max.y - 3.0, bx + 3.0, r.max.y, palette::AB_END);
 	}
 
+	// キーボードフォーカス時の左右キーシーク（±5秒）
+	if can_seek && duration > 0.5 && response.has_focus() {
+		let step = if ui.input(|i| i.modifiers.shift) {
+			15.0
+		} else {
+			5.0
+		};
+		if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+			res.seek_to = Some((position - step).clamp(0.0, (duration - 0.5).max(0.0)));
+		} else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+			res.seek_to = Some((position + step).clamp(0.0, (duration - 0.5).max(0.0)));
+		}
+	}
+
 	if can_seek
 		&& duration > 0.5
 		&& let Some(secs) = pointer_secs
 		&& (response.hovered() || response.dragged())
 	{
 		let t = secs.max(0.0) as u64;
-		response.on_hover_text(format!("{}:{:02} · {tooltip}", t / 60, t % 60));
+		response.clone().on_hover_text(format!("{}:{:02} · {tooltip}", t / 60, t % 60));
+	}
+	if response.has_focus() {
+		paint_focus_rect(p, r.shrink(1.0), palette::FOCUS_RING_ON_DARK);
 	}
 
 	res
@@ -512,8 +582,13 @@ pub fn icon_button(
 	tooltip: &str,
 ) -> Response {
 	let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+	let enabled = ui.is_enabled();
+	let response = if enabled {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	if ui.is_rect_visible(rect) {
-		let enabled = ui.is_enabled();
 		let pressed = enabled && response.is_pointer_button_down_on();
 		let hovered = enabled && response.hovered();
 		let sunken = pressed || active;
@@ -533,7 +608,7 @@ pub fn icon_button(
 		}
 		let r = snap_rect(rect);
 		let shift = if sunken { Vec2::splat(1.0) } else { Vec2::ZERO };
-		let active_lift = if active { -1.0 } else { 0.0 };
+		let active_lift = if active { -1.5 } else { 0.0 };
 		let center = Pos2::new(
 			r.center().x.floor() + shift.x,
 			r.center().y.floor() + shift.y + active_lift,
@@ -545,16 +620,19 @@ pub fn icon_button(
 				palette::TEXT
 			};
 			paint_icon(ui.painter(), icon, center, col);
-			// Spotify / YouTube Music 風のアクティブ状態インジケータ点
+			// Spotify / YouTube Music 風のアクティブ状態インジケータバー（ベベルと干渉しない位置）
 			if active {
 				fill_px(
 					ui.painter(),
-					r.center().x.floor() - 2.0,
-					r.max.y - 3.0,
-					r.center().x.floor() + 2.0,
+					r.center().x.floor() - 3.0,
+					r.max.y - 4.0,
+					r.center().x.floor() + 3.0,
 					r.max.y - 2.0,
 					palette::HEADER_BG,
 				);
+			}
+			if response.has_focus() {
+				paint_focus_rect(ui.painter(), r.shrink(3.0), palette::FOCUS_RING);
 			}
 		} else {
 			paint_icon(
@@ -746,13 +824,14 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
 	}
 }
 
-/// クラシック Motif / XMMS 風 3D ベベル音量スライダー（0.0..=1.0）。
+/// クラシック Motif / XMMS 風 3D ベベル音量スライダー（0.0..=1.0、キーボード操作＆フォーカス枠対応）。
 pub fn legacy_volume_slider(ui: &mut Ui, volume: &mut f32, width: f32, tooltip: &str) -> Response {
-	let height = 22.0;
+	let height = 26.0;
 	let (rect, mut response) =
 		ui.allocate_exact_size(Vec2::new(width.max(48.0), height), Sense::click_and_drag());
+	response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 	let r = snap_rect(rect);
-	let thumb_w = 9.0;
+	let thumb_w = 10.0;
 	let track_x0 = r.min.x + thumb_w * 0.5;
 	let track_x1 = (r.max.x - thumb_w * 0.5).max(track_x0 + 1.0);
 
@@ -763,6 +842,22 @@ pub fn legacy_volume_slider(ui: &mut Ui, volume: &mut f32, width: f32, tooltip: 
 		if (new_val - *volume).abs() > 1e-4 {
 			*volume = new_val;
 			response.mark_changed();
+		}
+	}
+	if response.has_focus() {
+		let delta = if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+			-0.05
+		} else if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+			0.05
+		} else {
+			0.0
+		};
+		if delta != 0.0 {
+			let new_val = (*volume + delta).clamp(0.0, 1.0);
+			if (new_val - *volume).abs() > 1e-4 {
+				*volume = new_val;
+				response.mark_changed();
+			}
 		}
 	}
 
@@ -787,8 +882,8 @@ pub fn legacy_volume_slider(ui: &mut Ui, volume: &mut f32, width: f32, tooltip: 
 			);
 		}
 		let thumb = Rect::from_min_max(
-			Pos2::new((thumb_cx - thumb_w * 0.5).floor(), cy - 8.0),
-			Pos2::new((thumb_cx + thumb_w * 0.5).floor(), cy + 8.0),
+			Pos2::new((thumb_cx - thumb_w * 0.5).floor(), cy - 9.0),
+			Pos2::new((thumb_cx + thumb_w * 0.5).floor(), cy + 9.0),
 		);
 		let thumb_fill = if response.is_pointer_button_down_on() {
 			palette::BG_ACTIVE
@@ -798,6 +893,9 @@ pub fn legacy_volume_slider(ui: &mut Ui, volume: &mut f32, width: f32, tooltip: 
 			palette::BG
 		};
 		paint_raised_bevel(ui.painter(), thumb, thumb_fill);
+		if response.has_focus() {
+			paint_focus_rect(ui.painter(), r.shrink(1.0), palette::FOCUS_RING);
+		}
 	}
 	response.on_hover_text(tooltip)
 }
@@ -827,6 +925,8 @@ pub fn apply_legacy_style(ctx: &egui::Context) {
 		v.extreme_bg_color = palette::WELL_BG;
 		v.code_bg_color = palette::WELL_BG;
 		v.override_text_color = None;
+		v.weak_text_alpha = 1.0;
+		v.weak_text_color = Some(palette::TEXT_HINT);
 		v.window_corner_radius = CornerRadius::ZERO;
 		v.menu_corner_radius = CornerRadius::ZERO;
 		v.window_shadow = Shadow::NONE;

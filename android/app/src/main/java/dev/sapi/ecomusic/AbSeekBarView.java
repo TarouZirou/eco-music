@@ -8,8 +8,7 @@ import android.view.View;
 
 /**
  * Retro LCD LED-segment seek bar with interactive Red A (start) and Blue B (end) loop markers.
- * - Tap / drag anywhere: seek playback position.
- * - Drag directly on Red A or Blue B handle: adjust loop start/end live.
+ * Draws a crisp 20dp LCD track centered inside a generous 44dp+ touch target for thumb precision.
  */
 public final class AbSeekBarView extends View {
     public interface Listener {
@@ -17,14 +16,15 @@ public final class AbSeekBarView extends View {
         void onAbChanged(long startMs, long endMs, boolean committed);
     }
 
-    private static final int COL_BG = 0xFF141B16;
-    private static final int COL_BORDER = 0xFF403E3A;
-    private static final int COL_DIM = 0xFF2A3E30;
-    private static final int COL_AB_DIM = 0xFF305646;
+    private static final int COL_BG = 0xFF101713;
+    private static final int COL_BORDER_DARK = 0xFF070B08;
+    private static final int COL_BORDER_LIGHT = 0xFF31473B;
+    private static final int COL_DIM = 0xFF283D2F;
+    private static final int COL_AB_DIM = 0xFF335E4B;
     private static final int COL_GREEN = 0xFF4EE068;
-    private static final int COL_KNOB = 0xFFE2F2E6;
-    public static final int COL_AB_START = 0xFFEE3232; // Red
-    public static final int COL_AB_END = 0xFF3282FF;   // Blue
+    private static final int COL_KNOB = 0xFFEAF7EE;
+    public static final int COL_AB_START = 0xFFFF5252; // WCAG AA Red on LCD
+    public static final int COL_AB_END = 0xFF5AA0FF;   // WCAG AA Blue on LCD
 
     private final Paint paint = new Paint();
     private long positionMs = 0;
@@ -37,6 +37,7 @@ public final class AbSeekBarView extends View {
 
     public AbSeekBarView(Context context) {
         super(context);
+        setFocusable(true);
         paint.setAntiAlias(false);
         paint.setStyle(Paint.Style.FILL);
     }
@@ -80,18 +81,25 @@ public final class AbSeekBarView extends View {
         float d = getResources().getDisplayMetrics().density;
         float w = getWidth();
         float h = getHeight();
+        float trackH = Math.min(h - d * 6f, d * 20f);
+        float top = Math.max(d * 3f, (h - trackH) * 0.5f);
+        float bottom = top + trackH;
         float pad = Math.max(2f, d * 2f);
         float x0 = pad;
         float x1 = Math.max(x0 + 1f, w - pad);
-        float y0 = pad;
-        float y1 = Math.max(y0 + 1f, h - pad);
+        float y0 = top + pad;
+        float y1 = Math.max(y0 + 1f, bottom - pad);
         float innerW = x1 - x0;
 
+        // Sunken LCD track well
         paint.setColor(COL_BG);
-        c.drawRect(0, 0, w, h, paint);
-        paint.setColor(COL_BORDER);
-        c.drawRect(0, 0, w, d, paint);
-        c.drawRect(0, 0, d, h, paint);
+        c.drawRect(0, top, w, bottom, paint);
+        paint.setColor(isFocused() ? COL_GREEN : COL_BORDER_DARK);
+        c.drawRect(0, top, w, top + d, paint);
+        c.drawRect(0, top, d, bottom, paint);
+        paint.setColor(isFocused() ? COL_GREEN : COL_BORDER_LIGHT);
+        c.drawRect(0, bottom - d, w, bottom, paint);
+        c.drawRect(w - d, top, w, bottom, paint);
 
         long disp = scrubMs >= 0 ? scrubMs : positionMs;
         float fillX = msToX(disp, x0, innerW);
@@ -117,25 +125,25 @@ public final class AbSeekBarView extends View {
         }
 
         if (durationMs > 500) {
-            float kw = Math.max(2f, d * 2f);
+            float kw = Math.max(2.5f, d * 2.5f);
             float kx = Math.max(x0 + kw, Math.min(x1 - kw, fillX));
             paint.setColor(COL_KNOB);
-            c.drawRect(kx - kw * 0.5f, y0, kx + kw * 0.5f, y1, paint);
+            c.drawRect(kx - kw * 0.5f, top + d, kx + kw * 0.5f, bottom - d, paint);
         }
 
-        // Red Start A marker
+        // Red Start A marker with protruding top handle tab
         if (abStartMs >= 0 && durationMs > 500) {
             float mx = Math.max(x0 + d, Math.min(x1 - d, msToX(abStartMs, x0, innerW)));
             paint.setColor(COL_AB_START);
-            c.drawRect(mx - d * 1.5f, 0, mx + d * 1.5f, h, paint);
-            c.drawRect(mx - d * 3f, 0, mx + d * 3f, d * 4f, paint);
+            c.drawRect(mx - d * 1.5f, top - d * 3f, mx + d * 1.5f, bottom, paint);
+            c.drawRect(mx - d * 4f, top - d * 4f, mx + d * 4f, top + d * 2f, paint);
         }
-        // Blue End B marker
+        // Blue End B marker with protruding bottom handle tab
         if (abEndMs >= 0 && durationMs > 500) {
             float mx = Math.max(x0 + d, Math.min(x1 - d, msToX(abEndMs, x0, innerW)));
             paint.setColor(COL_AB_END);
-            c.drawRect(mx - d * 1.5f, 0, mx + d * 1.5f, h, paint);
-            c.drawRect(mx - d * 3f, h - d * 4f, mx + d * 3f, h, paint);
+            c.drawRect(mx - d * 1.5f, top, mx + d * 1.5f, bottom + d * 3f, paint);
+            c.drawRect(mx - d * 4f, bottom - d * 2f, mx + d * 4f, bottom + d * 4f, paint);
         }
     }
 
@@ -145,7 +153,7 @@ public final class AbSeekBarView extends View {
         float d = getResources().getDisplayMetrics().density;
         float x0 = Math.max(2f, d * 2f);
         float innerW = Math.max(1f, getWidth() - x0 * 2f);
-        float touchSlop = d * 20f;
+        float touchSlop = d * 24f;
         float tx = ev.getX();
 
         switch (ev.getActionMasked()) {

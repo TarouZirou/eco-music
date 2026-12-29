@@ -6,18 +6,25 @@ import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.*;
 import androidx.media3.common.MediaItem;
@@ -45,9 +52,32 @@ public final class MainActivity extends Activity {
     private static final int REP_ONE = 2;
     private static final int REP_AB = 3;
 
+    // Retro-classic dark surface & WCAG AA contrast tokens
+    private static final int COL_BG = 0xFF0E1512;
+    private static final int COL_SURFACE = 0xFF16211C;
+    private static final int COL_WELL_BG = 0xFF0A100D;
+    private static final int COL_ROW_EVEN = 0xFF101815;
+    private static final int COL_ROW_ODD = 0xFF15201B;
+    private static final int COL_ROW_PLAYING = 0xFF173628;
+    private static final int COL_HEADER_BG = 0xFF0A246A;
+    private static final int COL_HEADER_LIGHT = 0xFF3E5EB5;
+    private static final int COL_HEADER_DARK = 0xFF041136;
+    private static final int COL_BTN_BG = 0xFF1F2C26;
+    private static final int COL_BTN_PRESSED = 0xFF15201B;
+    private static final int COL_BTN_DISABLED = 0xFF141C18;
+    private static final int COL_BEVEL_LIGHT = 0xFF476054;
+    private static final int COL_BEVEL_DARK = 0xFF070B09;
+    private static final int COL_TEXT_PRIMARY = 0xFFEAF7EE;
+    private static final int COL_TEXT_MUTED = 0xFF9EB8AA;
+    private static final int COL_TEXT_HINT = 0xFF8AA396;
+    private static final int COL_TEXT_DISABLED = 0xFF607369;
+    private static final int COL_ACCENT = 0xFF4EE068;
+    private static final int COL_ERROR = 0xFFFF6B6B;
+    private static final int COL_LCD_BG = 0xFF141B16;
+
     private enum StatusKind {
         READY, LOADING, LOADING_MORE, FETCHING_AUDIO, PLAYING, BUFFERING, PAUSED,
-        STOPPED, ERROR_RETRY, ERROR_STOPPED, LOADED, SAVED, RAW
+        STOPPED, ERROR_RETRY, ERROR_STOPPED, LOADED, SAVED, REMOVED, RAW
     }
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -59,7 +89,7 @@ public final class MainActivity extends Activity {
     private ThumbnailLoader thumbnailLoader;
 
     private I18n.Lang lang = I18n.Lang.JA;
-    private TextView headerCountView, statusView, nowView, clockView, volPctView, searchMetaView;
+    private TextView headerCountView, statusView, nowView, clockView, volPctView, searchMetaView, emptyListView;
     private Spinner savedView, langSpinner;
     private EditText urlInput, searchInput;
     private Button loadButton, localButton, saveButton, removeButton, caseButton, clearSearchButton, moreSearchButton;
@@ -73,7 +103,7 @@ public final class MainActivity extends Activity {
     private final List<Extractor.Track> tracks = new ArrayList<>();
     private final List<Integer> filteredIndices = new ArrayList<>();
     private final List<String> displayTitles = new ArrayList<>();
-    private ArrayAdapter<String> listAdapter;
+    private TrackListAdapter listAdapter;
 
     private Extractor.PageCursor nextCursor = null;
     private int totalHint = -1;
@@ -90,6 +120,7 @@ public final class MainActivity extends Activity {
     private long abStartMs = -1L;
     private long abEndMs = -1L;
     private String lastMediaId = null;
+    private boolean isCurrentlyPlaying = false;
 
     private boolean searchCaseSensitive = false;
     private String searchError = null;
@@ -135,13 +166,14 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((v, insets) -> {
                 var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-                v.setPadding(dp(12) + bars.left, dp(10) + bars.top, dp(12) + bars.right, dp(8) + bars.bottom);
+                v.setPadding(dp(12) + bars.left, dp(10) + bars.top, dp(12) + bars.right, dp(10) + bars.bottom);
                 return insets;
             });
         }
         thumbnailLoader = new ThumbnailLoader(thumbnailView, uiHandler);
 
         applyLanguage();
+        updateActionButtonsEnabled();
         acceptShare(getIntent());
         if (Build.VERSION.SDK_INT >= 33
             && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -152,8 +184,8 @@ public final class MainActivity extends Activity {
     private LinearLayout buildLayout() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF111A17);
-        root.setPadding(dp(12), dp(10), dp(12), dp(8));
+        root.setBackgroundColor(COL_BG);
+        root.setPadding(dp(12), dp(10), dp(12), dp(10));
 
         buildHeaderRow(root);
         buildSourceControls(root);
@@ -170,9 +202,11 @@ public final class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(0xFF0A246A);
-        header.setPadding(dp(8), dp(4), dp(6), dp(4));
-        root.addView(header);
+        header.setBackground(bevelBox(COL_HEADER_BG, COL_HEADER_LIGHT, COL_HEADER_DARK));
+        header.setPadding(dp(10), dp(6), dp(6), dp(6));
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(-1, -2);
+        headerLp.bottomMargin = dp(8);
+        root.addView(header, headerLp);
 
         TextView titleView = new TextView(this);
         titleView.setText("Eco Music");
@@ -182,7 +216,7 @@ public final class MainActivity extends Activity {
         header.addView(titleView);
 
         headerCountView = new TextView(this);
-        headerCountView.setTextColor(0xFFD8E6FF);
+        headerCountView.setTextColor(0xFFE0ECFF);
         headerCountView.setTextSize(12);
         headerCountView.setTypeface(Typeface.MONOSPACE);
         headerCountView.setGravity(Gravity.END);
@@ -190,12 +224,12 @@ public final class MainActivity extends Activity {
         header.addView(headerCountView, new LinearLayout.LayoutParams(0, -2, 1));
 
         langSpinner = new Spinner(this);
+        langSpinner.setMinimumHeight(dp(44));
+        langSpinner.setPopupBackgroundDrawable(new ColorDrawable(COL_SURFACE));
         I18n.Lang[] allLangs = I18n.Lang.values();
         String[] langNames = new String[allLangs.length];
         for (int i = 0; i < allLangs.length; i++) langNames[i] = allLangs[i].shortCode;
-        ArrayAdapter<String> langAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, langNames);
-        langAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        langSpinner.setAdapter(langAdapter);
+        langSpinner.setAdapter(styledSpinnerAdapter(langNames, true));
         suppressLangSelect = true;
         langSpinner.setSelection(lang.ordinal());
         suppressLangSelect = false;
@@ -216,10 +250,17 @@ public final class MainActivity extends Activity {
 
     private void buildSourceControls(LinearLayout root) {
         savedView = new Spinner(this);
-        root.addView(savedView);
+        savedView.setMinimumHeight(dp(48));
+        savedView.setBackground(bevelBox(COL_BTN_BG, COL_BEVEL_LIGHT, COL_BEVEL_DARK));
+        savedView.setPopupBackgroundDrawable(new ColorDrawable(COL_SURFACE));
+        savedView.setPadding(dp(10), dp(4), dp(10), dp(4));
+        LinearLayout.LayoutParams savedLp = new LinearLayout.LayoutParams(-1, dp(48));
+        savedLp.bottomMargin = dp(6);
+        root.addView(savedView, savedLp);
         savedView.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onNothingSelected(AdapterView<?> p) { }
+            @Override public void onNothingSelected(AdapterView<?> p) { updateActionButtonsEnabled(); }
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                updateActionButtonsEnabled();
                 if (pos > 0) {
                     String url = store.urlAt(pos - 1);
                     if (url != null) {
@@ -233,8 +274,11 @@ public final class MainActivity extends Activity {
         urlInput = new EditText(this);
         urlInput.setSingleLine(true);
         urlInput.setTextSize(13);
-        urlInput.setTextColor(0xFFE2F2E6);
-        urlInput.setHintTextColor(0xFF7B9488);
+        urlInput.setTextColor(COL_TEXT_PRIMARY);
+        urlInput.setHintTextColor(COL_TEXT_HINT);
+        urlInput.setBackground(bevelInputBg());
+        urlInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        urlInput.setMinimumHeight(dp(48));
         setUrlQuietly(store.loadLastUrl());
         urlInput.addTextChangedListener(new TextWatcher() {
             private int beforeLen = 0;
@@ -253,33 +297,44 @@ public final class MainActivity extends Activity {
                 }
             }
         });
-        root.addView(urlInput);
+        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(-1, dp(48));
+        urlLp.bottomMargin = dp(6);
+        root.addView(urlInput, urlLp);
 
         LinearLayout actions = row(root);
-        loadButton = button(actions, "", () -> loadWithAutoplay(false));
-        localButton = button(actions, "", this::openLocalPicker);
-        saveButton = button(actions, "", this::saveBookmark);
-        removeButton = button(actions, "", this::removeBookmark);
+        LinearLayout.LayoutParams actLp = (LinearLayout.LayoutParams) actions.getLayoutParams();
+        actLp.bottomMargin = dp(8);
+        loadButton = button(actions, "", () -> loadWithAutoplay(false), true);
+        localButton = button(actions, "", this::openLocalPicker, false);
+        saveButton = button(actions, "", this::saveBookmark, false);
+        removeButton = button(actions, "", this::removeBookmark, false);
     }
 
     private void buildSearchRow(LinearLayout root) {
         LinearLayout searchRow = row(root);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams srLp = (LinearLayout.LayoutParams) searchRow.getLayoutParams();
+        srLp.bottomMargin = dp(6);
+
         searchInput = new EditText(this);
         searchInput.setSingleLine(true);
-        searchInput.setTextSize(12);
-        searchInput.setTextColor(0xFFE2F2E6);
-        searchInput.setHintTextColor(0xFF7B9488);
+        searchInput.setTextSize(13);
+        searchInput.setTextColor(COL_TEXT_PRIMARY);
+        searchInput.setHintTextColor(COL_TEXT_HINT);
+        searchInput.setBackground(bevelInputBg());
+        searchInput.setPadding(dp(10), dp(6), dp(10), dp(6));
+        searchInput.setMinimumHeight(dp(44));
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) { }
             @Override public void onTextChanged(CharSequence s, int st, int b, int c) { }
             @Override public void afterTextChanged(Editable s) { rebuildFilter(); }
         });
-        searchRow.addView(searchInput, new LinearLayout.LayoutParams(0, -2, 1));
+        searchRow.addView(searchInput, new LinearLayout.LayoutParams(0, dp(44), 1));
 
         caseButton = compactButton(searchRow, "Aa", () -> {
             searchCaseSensitive = !searchCaseSensitive;
-            caseButton.setTextColor(searchCaseSensitive ? 0xFF4EE068 : 0xFFE2F2E6);
+            caseButton.setSelected(searchCaseSensitive);
+            caseButton.setTextColor(searchCaseSensitive ? COL_ACCENT : COL_TEXT_PRIMARY);
             rebuildFilter();
         });
         clearSearchButton = compactButton(searchRow, "×", () -> {
@@ -293,18 +348,40 @@ public final class MainActivity extends Activity {
         searchMetaView = new TextView(this);
         searchMetaView.setTypeface(Typeface.MONOSPACE);
         searchMetaView.setTextSize(11);
-        searchMetaView.setTextColor(0xFF98B0A4);
-        searchMetaView.setPadding(dp(4), 0, dp(2), 0);
+        searchMetaView.setTextColor(COL_TEXT_MUTED);
+        searchMetaView.setGravity(Gravity.CENTER);
+        searchMetaView.setBackground(bevelBox(COL_WELL_BG, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        searchMetaView.setPadding(dp(8), dp(4), dp(8), dp(4));
         searchMetaView.setText("PCRE");
-        searchRow.addView(searchMetaView);
+        LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(-2, dp(44));
+        metaLp.leftMargin = dp(6);
+        searchRow.addView(searchMetaView, metaLp);
     }
 
     private void buildTrackList(LinearLayout root) {
+        FrameLayout listContainer = new FrameLayout(this);
+        listContainer.setBackground(bevelBox(COL_WELL_BG, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        listContainer.setPadding(dp(2), dp(2), dp(2), dp(2));
+        LinearLayout.LayoutParams containerLp = new LinearLayout.LayoutParams(-1, 0, 1);
+        containerLp.bottomMargin = dp(8);
+        root.addView(listContainer, containerLp);
+
         list = new ListView(this);
         list.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
-        listAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, displayTitles);
+        list.setDivider(new ColorDrawable(0xFF1B2721));
+        list.setDividerHeight(Math.max(1, dp(1)));
+        listAdapter = new TrackListAdapter();
         list.setAdapter(listAdapter);
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        listContainer.addView(list, new FrameLayout.LayoutParams(-1, -1));
+
+        emptyListView = new TextView(this);
+        emptyListView.setGravity(Gravity.CENTER);
+        emptyListView.setTextColor(COL_TEXT_MUTED);
+        emptyListView.setTextSize(14);
+        emptyListView.setPadding(dp(24), dp(24), dp(24), dp(24));
+        listContainer.addView(emptyListView, new FrameLayout.LayoutParams(-1, -1));
+        list.setEmptyView(emptyListView);
+
         list.setOnItemClickListener((p, v, pos, id) -> {
             int realIdx = isSearchActive() && pos < filteredIndices.size() ? filteredIndices.get(pos) : pos;
             play(realIdx);
@@ -328,7 +405,9 @@ public final class MainActivity extends Activity {
 
     private void buildTransportRow(LinearLayout root) {
         LinearLayout transport = row(root);
-        transport.setPadding(0, dp(4), 0, dp(4));
+        LinearLayout.LayoutParams trLp = (LinearLayout.LayoutParams) transport.getLayoutParams();
+        trLp.bottomMargin = dp(6);
+
         playBtn = iconBtn(transport, IconButtonView.Icon.PLAY, () -> play(-1));
         playBtn.setEnabled(false);
         prevBtn = iconBtn(transport, IconButtonView.Icon.PREV, () -> { if (controller != null) controller.seekToPreviousMediaItem(); });
@@ -339,6 +418,7 @@ public final class MainActivity extends Activity {
             shuffleOn = !shuffleOn;
             store.saveShuffle(shuffleOn);
             shuffleBtn.setActive(shuffleOn);
+            updateToggleDescriptions();
         });
         shuffleBtn.setActive(shuffleOn);
         repeatBtn = iconBtn(transport, IconButtonView.Icon.REPEAT, this::cycleRepeatMode);
@@ -348,12 +428,18 @@ public final class MainActivity extends Activity {
     private void buildVolumeRow(LinearLayout root) {
         LinearLayout volRow = row(root);
         volRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams vrLp = (LinearLayout.LayoutParams) volRow.getLayoutParams();
+        vrLp.bottomMargin = dp(8);
+
         muteBtn = new IconButtonView(this, volume <= 0.001f ? IconButtonView.Icon.VOL_MUTE : IconButtonView.Icon.VOL_HIGH);
         muteBtn.setOnClickListener(v -> toggleMute());
-        volRow.addView(muteBtn, new LinearLayout.LayoutParams(dp(36), dp(28)));
+        LinearLayout.LayoutParams muteLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        muteLp.rightMargin = dp(6);
+        volRow.addView(muteBtn, muteLp);
 
         volumeBar = new SeekBar(this);
         volumeBar.setMax(100);
+        volumeBar.setMinimumHeight(dp(44));
         volumeBar.setProgress(Math.round(volume * 100f));
         volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
@@ -366,13 +452,13 @@ public final class MainActivity extends Activity {
             @Override public void onStartTrackingTouch(SeekBar sb) { }
             @Override public void onStopTrackingTouch(SeekBar sb) { }
         });
-        volRow.addView(volumeBar, new LinearLayout.LayoutParams(0, -2, 1));
+        volRow.addView(volumeBar, new LinearLayout.LayoutParams(0, dp(44), 1));
 
         volPctView = new TextView(this);
         volPctView.setTypeface(Typeface.MONOSPACE);
         volPctView.setTextSize(12);
-        volPctView.setTextColor(0xFF98B0A4);
-        volPctView.setPadding(dp(4), 0, 0, 0);
+        volPctView.setTextColor(COL_TEXT_MUTED);
+        volPctView.setPadding(dp(6), 0, dp(2), 0);
         volRow.addView(volPctView);
         applyVolumeUiAndPlayer();
     }
@@ -381,15 +467,18 @@ public final class MainActivity extends Activity {
         LinearLayout lcdCard = new LinearLayout(this);
         lcdCard.setOrientation(LinearLayout.HORIZONTAL);
         lcdCard.setGravity(Gravity.CENTER_VERTICAL);
-        lcdCard.setBackgroundColor(0xFF141B16);
-        lcdCard.setPadding(dp(6), dp(6), dp(6), dp(6));
-        root.addView(lcdCard);
+        lcdCard.setBackground(bevelBox(COL_LCD_BG, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        lcdCard.setPadding(dp(8), dp(8), dp(8), dp(6));
+        LinearLayout.LayoutParams lcdLp = new LinearLayout.LayoutParams(-1, -2);
+        lcdLp.bottomMargin = dp(6);
+        root.addView(lcdCard, lcdLp);
 
         thumbnailView = new ImageView(this);
         thumbnailView.setScaleType(ImageView.ScaleType.CENTER_CROP);
         thumbnailView.setVisibility(View.GONE);
-        LinearLayout.LayoutParams thumbParams = new LinearLayout.LayoutParams(dp(88), dp(50));
-        thumbParams.setMargins(0, 0, dp(8), 0);
+        thumbnailView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams thumbParams = new LinearLayout.LayoutParams(dp(96), dp(54));
+        thumbParams.setMargins(0, 0, dp(10), 0);
         lcdCard.addView(thumbnailView, thumbParams);
 
         LinearLayout lcdCol = new LinearLayout(this);
@@ -397,8 +486,9 @@ public final class MainActivity extends Activity {
         lcdCard.addView(lcdCol, new LinearLayout.LayoutParams(0, -2, 1));
 
         nowView = new TextView(this);
-        nowView.setTextColor(0xFFE2F2E6);
+        nowView.setTextColor(COL_TEXT_PRIMARY);
         nowView.setTextSize(14);
+        nowView.setTypeface(Typeface.DEFAULT_BOLD);
         nowView.setSingleLine(true);
         nowView.setEllipsize(TextUtils.TruncateAt.END);
         lcdCol.addView(nowView);
@@ -406,19 +496,23 @@ public final class MainActivity extends Activity {
         LinearLayout clockRow = new LinearLayout(this);
         clockRow.setOrientation(LinearLayout.HORIZONTAL);
         clockRow.setGravity(Gravity.CENTER_VERTICAL);
-        lcdCol.addView(clockRow);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(-1, -2);
+        crLp.topMargin = dp(4);
+        lcdCol.addView(clockRow, crLp);
 
         clockView = new TextView(this);
         clockView.setText("0:00 / 0:00");
-        clockView.setTextColor(0xFF4EE068);
+        clockView.setTextColor(COL_ACCENT);
         clockView.setTextSize(12);
         clockView.setTypeface(Typeface.MONOSPACE);
         clockRow.addView(clockView, new LinearLayout.LayoutParams(0, -2, 1));
 
         chipA = abChip(clockRow, "A", AbSeekBarView.COL_AB_START, () -> setAbPointAtCurrent(true));
         chipB = abChip(clockRow, "B", AbSeekBarView.COL_AB_END, () -> setAbPointAtCurrent(false));
-        chipClearAb = abChip(clockRow, "×", 0xFFE2F2E6, this::clearAbLoop);
+        chipClearAb = abChip(clockRow, "×", COL_TEXT_PRIMARY, this::clearAbLoop);
         chipClearAb.setVisibility(View.GONE);
+        chipA.setEnabled(false);
+        chipB.setEnabled(false);
 
         seekBar = new AbSeekBarView(this);
         seekBar.setListener(new AbSeekBarView.Listener() {
@@ -431,19 +525,20 @@ public final class MainActivity extends Activity {
                 onAbRangeUpdated(committed);
             }
         });
-        LinearLayout.LayoutParams sbParams = new LinearLayout.LayoutParams(-1, dp(30));
-        sbParams.topMargin = dp(4);
+        LinearLayout.LayoutParams sbParams = new LinearLayout.LayoutParams(-1, dp(44));
+        sbParams.topMargin = dp(2);
         lcdCol.addView(seekBar, sbParams);
     }
 
     private void buildStatusBar(LinearLayout root) {
         statusView = new TextView(this);
-        statusView.setTextSize(11);
-        statusView.setTextColor(0xFF98B0A4);
+        statusView.setTextSize(12);
+        statusView.setTextColor(COL_TEXT_MUTED);
         statusView.setSingleLine(true);
         statusView.setEllipsize(TextUtils.TruncateAt.END);
-        statusView.setPadding(dp(2), dp(4), dp(2), 0);
-        root.addView(statusView);
+        statusView.setBackground(bevelBox(COL_SURFACE, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        statusView.setPadding(dp(8), dp(5), dp(8), dp(5));
+        root.addView(statusView, new LinearLayout.LayoutParams(-1, -2));
     }
 
     @Override protected void onStart() {
@@ -514,11 +609,68 @@ public final class MainActivity extends Activity {
         saveButton.setText(s.btnSave);
         removeButton.setText(s.btnRemove);
         searchInput.setHint(s.searchHint);
+
+        // Accessible labels (TalkBack / Switch Access) for all non-text controls
+        langSpinner.setContentDescription(s.cdLanguage);
+        playBtn.setContentDescription(s.cdPlay);
+        prevBtn.setContentDescription(s.cdPrev);
+        playPauseBtn.setContentDescription(s.cdPlayPause);
+        nextBtn.setContentDescription(s.cdNext);
+        stopBtn.setContentDescription(s.cdStop);
+        muteBtn.setContentDescription(s.cdMute);
+        volumeBar.setContentDescription(s.cdVolume);
+        seekBar.setContentDescription(s.cdSeek);
+        caseButton.setContentDescription(s.cdCaseSensitive);
+        clearSearchButton.setContentDescription(s.cdClearSearch);
+        chipA.setContentDescription(s.cdSetA);
+        chipB.setContentDescription(s.cdSetB);
+        chipClearAb.setContentDescription(s.cdClearAb);
+        updateToggleDescriptions();
+
         refreshBookmarks();
         updateHeaderCount();
+        updateEmptyStateText();
         renderStatusText();
         if (controller == null || controller.getMediaItemCount() == 0) {
             nowView.setText(s.nowPlaceholder);
+        }
+    }
+
+    private void updateToggleDescriptions() {
+        I18n.Strings s = tr();
+        if (shuffleBtn != null) {
+            shuffleBtn.setContentDescription(shuffleOn ? s.cdShuffleOn : s.cdShuffleOff);
+        }
+        if (repeatBtn != null) {
+            switch (repeatMode) {
+                case REP_ALL: repeatBtn.setContentDescription(s.cdRepeatAll); break;
+                case REP_ONE: repeatBtn.setContentDescription(s.cdRepeatOne); break;
+                case REP_AB: repeatBtn.setContentDescription(s.cdRepeatAb); break;
+                default: repeatBtn.setContentDescription(s.cdRepeatOff); break;
+            }
+        }
+    }
+
+    private void updateEmptyStateText() {
+        if (emptyListView == null) return;
+        I18n.Strings s = tr();
+        if (busy) {
+            emptyListView.setText(s.statusLoading);
+        } else if (isSearchActive() && searchError == null) {
+            emptyListView.setText(s.emptySearchHint);
+        } else if (searchError != null) {
+            emptyListView.setText(searchError);
+        } else {
+            emptyListView.setText(s.emptyTracksHint);
+        }
+    }
+
+    private void updateActionButtonsEnabled() {
+        if (loadButton != null) loadButton.setEnabled(!busy);
+        if (localButton != null) localButton.setEnabled(!busy);
+        if (saveButton != null) saveButton.setEnabled(!busy && !loadedUrl.isEmpty());
+        if (removeButton != null) {
+            removeButton.setEnabled(!busy && savedView != null && savedView.getSelectedItemPosition() > 0);
         }
     }
 
@@ -556,6 +708,7 @@ public final class MainActivity extends Activity {
             case ERROR_STOPPED: statusView.setText(s.statusErrorStopped); break;
             case LOADED: statusView.setText(loadedTitle + " · " + tracks.size() + s.tracksSuffix); break;
             case SAVED: statusView.setText(s.statusSaved); break;
+            case REMOVED: statusView.setText(s.statusRemoved); break;
             case RAW: statusView.setText(statusRaw); break;
         }
     }
@@ -629,7 +782,8 @@ public final class MainActivity extends Activity {
         stickToBottomOnAppend = false;
         nextCursor = null;
         totalHint = -1;
-        loadButton.setEnabled(false);
+        updateActionButtonsEnabled();
+        updateEmptyStateText();
         setStatus(StatusKind.LOADING, "");
         final int token = ++loadGeneration;
         store.saveLastUrl(expr.canonical());
@@ -646,7 +800,7 @@ public final class MainActivity extends Activity {
                     nextCursor = result.nextCursor;
                     totalHint = result.totalHint;
                     busy = false;
-                    loadButton.setEnabled(true);
+                    updateActionButtonsEnabled();
                     playBtn.setEnabled(controller != null && !tracks.isEmpty());
                     rebuildFilter();
                     updateHeaderCount();
@@ -662,7 +816,8 @@ public final class MainActivity extends Activity {
                     if (isDestroyed() || token != loadGeneration) return;
                     busy = false;
                     autoplayAfterLoad = false;
-                    loadButton.setEnabled(true);
+                    updateActionButtonsEnabled();
+                    updateEmptyStateText();
                     setStatus(StatusKind.RAW, tr().errLoadFailed);
                 });
             }
@@ -731,17 +886,18 @@ public final class MainActivity extends Activity {
 
         if (q.isEmpty()) {
             searchMetaView.setText("PCRE");
-            searchMetaView.setTextColor(0xFF98B0A4);
+            searchMetaView.setTextColor(COL_TEXT_MUTED);
             moreSearchButton.setVisibility(View.GONE);
         } else if (res.hasError()) {
             searchMetaView.setText("ERR");
-            searchMetaView.setTextColor(0xFFEE4444);
+            searchMetaView.setTextColor(COL_ERROR);
             moreSearchButton.setVisibility(View.GONE);
         } else {
             searchMetaView.setText(filteredIndices.size() + "/" + tracks.size());
-            searchMetaView.setTextColor(0xFF98B0A4);
+            searchMetaView.setTextColor(COL_TEXT_MUTED);
             moreSearchButton.setVisibility(nextCursor != null && !loadingMore ? View.VISIBLE : View.GONE);
         }
+        updateEmptyStateText();
         listAdapter.notifyDataSetChanged();
     }
 
@@ -801,6 +957,9 @@ public final class MainActivity extends Activity {
         controller.stop();
         controller.clearMediaItems();
         thumbnailLoader.clear();
+        lastMediaId = null;
+        isCurrentlyPlaying = false;
+        listAdapter.notifyDataSetChanged();
         seekBar.setProgress(0, 0);
         clockView.setText("0:00 / 0:00");
         nowView.setText(tr().nowPlaceholder);
@@ -846,6 +1005,7 @@ public final class MainActivity extends Activity {
                 repeatBtn.setActive(false);
                 break;
         }
+        updateToggleDescriptions();
     }
 
     private void applyPlayerRepeatMode() {
@@ -884,6 +1044,8 @@ public final class MainActivity extends Activity {
         seekBar.setAbRange(abStartMs, abEndMs);
         chipA.setText(abStartMs >= 0L ? ("A " + fmtClock(abStartMs)) : "A");
         chipB.setText(abEndMs >= 0L ? ("B " + fmtClock(abEndMs)) : "B");
+        chipA.setBackground(abChipBg(AbSeekBarView.COL_AB_START, abStartMs >= 0L));
+        chipB.setBackground(abChipBg(AbSeekBarView.COL_AB_END, abEndMs >= 0L));
         chipClearAb.setVisibility((abStartMs >= 0L || abEndMs >= 0L) ? View.VISIBLE : View.GONE);
     }
 
@@ -966,19 +1128,27 @@ public final class MainActivity extends Activity {
     private void renderPlayer() {
         if (controller == null) return;
         boolean hasItems = controller.getMediaItemCount() > 0;
+        long dur = hasItems ? Math.max(0L, controller.getDuration()) : 0L;
         prevBtn.setEnabled(hasItems);
         playPauseBtn.setEnabled(hasItems);
         nextBtn.setEnabled(hasItems);
         stopBtn.setEnabled(hasItems);
-        playPauseBtn.setIcon(hasItems && controller.isPlaying()
+        chipA.setEnabled(hasItems && dur > 500L);
+        chipB.setEnabled(hasItems && dur > 500L);
+        chipA.setAlpha(chipA.isEnabled() ? 1.0f : 0.45f);
+        chipB.setAlpha(chipB.isEnabled() ? 1.0f : 0.45f);
+
+        boolean playingNow = hasItems && controller.isPlaying();
+        playPauseBtn.setIcon(playingNow
             ? IconButtonView.Icon.PAUSE : IconButtonView.Icon.PLAY_PAUSE);
-        playPauseBtn.setActive(hasItems && !controller.isPlaying() && controller.getPlaybackState() != Player.STATE_IDLE);
+        playPauseBtn.setActive(hasItems && !playingNow && controller.getPlaybackState() != Player.STATE_IDLE);
 
         CharSequence title = controller.getMediaMetadata().title;
         nowView.setText(!hasItems || title == null ? tr().nowPlaceholder : title);
 
         MediaItem current = controller.getCurrentMediaItem();
         String curId = current != null ? current.mediaId : null;
+        boolean playingChanged = !TextUtils.equals(lastMediaId, curId) || isCurrentlyPlaying != playingNow;
         if (curId != null) {
             if (lastMediaId != null && !curId.equals(lastMediaId)) {
                 clearAbLoop();
@@ -986,6 +1156,10 @@ public final class MainActivity extends Activity {
             lastMediaId = curId;
         } else {
             lastMediaId = null;
+        }
+        isCurrentlyPlaying = playingNow;
+        if (playingChanged && listAdapter != null) {
+            listAdapter.notifyDataSetChanged();
         }
 
         if (current != null && hasItems) {
@@ -1002,24 +1176,22 @@ public final class MainActivity extends Activity {
         uiHandler.removeCallbacks(progressTick);
         if (hasItems) {
             long pos = Math.max(0L, controller.getCurrentPosition());
-            long dur = Math.max(0L, controller.getDuration());
             seekBar.setProgress(pos, dur);
             clockView.setText(fmtClock(pos) + " / " + fmtClock(dur));
-            if (controller.isPlaying()) uiHandler.postDelayed(progressTick, 250L);
+            if (playingNow) uiHandler.postDelayed(progressTick, 250L);
         }
 
         if (controller.getPlayerError() != null) {
             setStatus(controller.getPlayWhenReady() ? StatusKind.ERROR_RETRY : StatusKind.ERROR_STOPPED, "");
-        } else if (controller.isPlaying()) setStatus(StatusKind.PLAYING, "");
+        } else if (playingNow) setStatus(StatusKind.PLAYING, "");
         else if (controller.getPlaybackState() == Player.STATE_BUFFERING) setStatus(StatusKind.BUFFERING, "");
         else if (hasItems) setStatus(StatusKind.PAUSED, "");
     }
 
     private void refreshBookmarks() {
         List<String> names = store.bookmarkTitles(tr().selectBookmark);
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        savedView.setAdapter(adapter);
+        savedView.setAdapter(styledSpinnerAdapter(names.toArray(new String[0]), false));
+        updateActionButtonsEnabled();
     }
 
     private void saveBookmark() {
@@ -1044,6 +1216,7 @@ public final class MainActivity extends Activity {
         int index = savedView.getSelectedItemPosition() - 1;
         if (store.removeBookmark(index)) {
             refreshBookmarks();
+            setStatus(StatusKind.REMOVED, "");
         }
     }
 
@@ -1053,39 +1226,132 @@ public final class MainActivity extends Activity {
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-    private LinearLayout row(LinearLayout root) { LinearLayout r = new LinearLayout(this); root.addView(r); return r; }
 
-    private Button button(LinearLayout row, String title, Runnable action) {
+    private LinearLayout row(LinearLayout root) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(r, new LinearLayout.LayoutParams(-1, -2));
+        return r;
+    }
+
+    private ArrayAdapter<String> styledSpinnerAdapter(String[] items, boolean compact) {
+        return new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                tv.setTextColor(compact ? 0xFFFFFFFF : COL_TEXT_PRIMARY);
+                tv.setTextSize(compact ? 12 : 13);
+                tv.setSingleLine(true);
+                tv.setEllipsize(TextUtils.TruncateAt.END);
+                tv.setPadding(dp(4), dp(4), dp(4), dp(4));
+                return tv;
+            }
+            @Override public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
+                tv.setBackgroundColor(COL_SURFACE);
+                tv.setTextColor(COL_TEXT_PRIMARY);
+                tv.setTextSize(14);
+                tv.setMinimumHeight(dp(48));
+                tv.setGravity(Gravity.CENTER_VERTICAL);
+                tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+                return tv;
+            }
+        };
+    }
+
+    private Drawable bevelBox(int fill, int topLeft, int bottomRight) {
+        int b = Math.max(1, dp(1));
+        GradientDrawable outer = new GradientDrawable();
+        outer.setColor(bottomRight);
+        GradientDrawable tl = new GradientDrawable();
+        tl.setColor(topLeft);
+        GradientDrawable inner = new GradientDrawable();
+        inner.setColor(fill);
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{outer, tl, inner});
+        ld.setLayerInset(1, 0, 0, b, b);
+        ld.setLayerInset(2, b, b, b, b);
+        return ld;
+    }
+
+    private Drawable bevelButtonBg() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled},
+            bevelBox(COL_BTN_DISABLED, 0xFF28362F, COL_BEVEL_DARK));
+        states.addState(new int[]{android.R.attr.state_pressed},
+            bevelBox(COL_BTN_PRESSED, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        states.addState(new int[]{android.R.attr.state_selected},
+            bevelBox(COL_ROW_PLAYING, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        states.addState(new int[]{android.R.attr.state_focused},
+            bevelBox(COL_BTN_BG, COL_ACCENT, COL_ACCENT));
+        states.addState(new int[]{},
+            bevelBox(COL_BTN_BG, COL_BEVEL_LIGHT, COL_BEVEL_DARK));
+        return states;
+    }
+
+    private Drawable bevelInputBg() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},
+            bevelBox(COL_WELL_BG, COL_ACCENT, COL_ACCENT));
+        states.addState(new int[]{},
+            bevelBox(COL_WELL_BG, COL_BEVEL_DARK, COL_BEVEL_LIGHT));
+        return states;
+    }
+
+    private Drawable abChipBg(int borderColor, boolean active) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(active ? 0xFF22362B : 0xFF17231C);
+        bg.setStroke(Math.max(1, dp(1)), borderColor);
+        return bg;
+    }
+
+    private ColorStateList buttonTextColors() {
+        return new ColorStateList(
+            new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
+            new int[]{COL_TEXT_DISABLED, COL_TEXT_PRIMARY}
+        );
+    }
+
+    private Button button(LinearLayout row, String title, Runnable action, boolean first) {
         Button b = new Button(this);
         b.setText(title);
-        b.setTextSize(12);
-        b.setMinHeight(dp(34));
-        b.setMinimumHeight(dp(34));
-        b.setPadding(dp(4), dp(2), dp(4), dp(2));
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTextColor(buttonTextColors());
+        b.setBackground(bevelButtonBg());
+        b.setMinHeight(dp(44));
+        b.setMinimumHeight(dp(44));
+        b.setPadding(dp(6), dp(4), dp(6), dp(4));
         b.setOnClickListener(v -> action.run());
-        row.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(44), 1);
+        if (!first) lp.leftMargin = dp(6);
+        row.addView(b, lp);
         return b;
     }
 
     private Button compactButton(LinearLayout row, String title, Runnable action) {
         Button b = new Button(this);
         b.setText(title);
-        b.setTextSize(11);
-        b.setMinWidth(dp(32));
-        b.setMinimumWidth(dp(32));
-        b.setMinHeight(dp(30));
-        b.setMinimumHeight(dp(30));
-        b.setPadding(dp(4), dp(2), dp(4), dp(2));
+        b.setAllCaps(false);
+        b.setTextSize(12);
+        b.setTypeface(Typeface.MONOSPACE);
+        b.setTextColor(buttonTextColors());
+        b.setBackground(bevelButtonBg());
+        b.setMinWidth(dp(44));
+        b.setMinimumWidth(dp(44));
+        b.setMinHeight(dp(44));
+        b.setMinimumHeight(dp(44));
+        b.setPadding(dp(6), dp(4), dp(6), dp(4));
         b.setOnClickListener(v -> action.run());
-        row.addView(b, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(44));
+        lp.leftMargin = dp(6);
+        row.addView(b, lp);
         return b;
     }
 
     private IconButtonView iconBtn(LinearLayout row, IconButtonView.Icon icon, Runnable action) {
         IconButtonView b = new IconButtonView(this, icon);
         b.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1);
-        lp.setMargins(dp(2), 0, dp(2), 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1);
+        lp.setMargins(dp(3), 0, dp(3), 0);
         row.addView(b, lp);
         return b;
     }
@@ -1094,14 +1360,100 @@ public final class MainActivity extends Activity {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(color);
-        tv.setTextSize(11);
+        tv.setTextSize(12);
         tv.setTypeface(Typeface.MONOSPACE);
-        tv.setBackgroundColor(0xFF1C2922);
-        tv.setPadding(dp(6), dp(2), dp(6), dp(2));
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(abChipBg(color, false));
+        tv.setMinWidth(dp(40));
+        tv.setMinimumWidth(dp(40));
+        tv.setMinHeight(dp(36));
+        tv.setMinimumHeight(dp(36));
+        tv.setPadding(dp(8), dp(4), dp(8), dp(4));
         tv.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.leftMargin = dp(4);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(36));
+        lp.leftMargin = dp(6);
         row.addView(tv, lp);
         return tv;
+    }
+
+    /** Retro-styled track list adapter with tabular track numbers, 48dp rows, and active playback accent. */
+    private final class TrackListAdapter extends BaseAdapter {
+        @Override public int getCount() { return displayTitles.size(); }
+        @Override public Object getItem(int position) { return displayTitles.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            RowHolder h;
+            if (convertView == null) {
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setMinimumHeight(dp(48));
+
+                View bar = new View(MainActivity.this);
+                row.addView(bar, new LinearLayout.LayoutParams(dp(3), -1));
+
+                TextView idx = new TextView(MainActivity.this);
+                idx.setTypeface(Typeface.MONOSPACE);
+                idx.setTextSize(12);
+                idx.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                idx.setPadding(dp(8), 0, dp(8), 0);
+                row.addView(idx, new LinearLayout.LayoutParams(dp(42), -2));
+
+                TextView title = new TextView(MainActivity.this);
+                title.setTextSize(14);
+                title.setSingleLine(true);
+                title.setEllipsize(TextUtils.TruncateAt.END);
+                title.setPadding(0, dp(10), dp(12), dp(10));
+                row.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+
+                h = new RowHolder(row, bar, idx, title);
+                row.setTag(h);
+                convertView = row;
+            } else {
+                h = (RowHolder) convertView.getTag();
+            }
+
+            int realIdx = isSearchActive() && position < filteredIndices.size()
+                ? filteredIndices.get(position) : position;
+            boolean isPlayingTrack = false;
+            if (lastMediaId != null && realIdx >= 0 && realIdx < tracks.size()) {
+                isPlayingTrack = lastMediaId.equals(tracks.get(realIdx).url);
+            }
+
+            h.root.setBackgroundColor(isPlayingTrack
+                ? COL_ROW_PLAYING
+                : (position % 2 == 1 ? COL_ROW_ODD : COL_ROW_EVEN));
+            h.accentBar.setBackgroundColor(isPlayingTrack ? COL_ACCENT : 0x00000000);
+
+            if (isPlayingTrack) {
+                h.indexView.setText(isCurrentlyPlaying ? ">" : "||");
+                h.indexView.setTextColor(COL_ACCENT);
+                h.titleView.setTextColor(COL_TEXT_PRIMARY);
+                h.titleView.setTypeface(Typeface.DEFAULT_BOLD);
+            } else {
+                h.indexView.setText(String.valueOf(realIdx + 1));
+                h.indexView.setTextColor(COL_TEXT_MUTED);
+                h.titleView.setTextColor(COL_TEXT_PRIMARY);
+                h.titleView.setTypeface(Typeface.DEFAULT);
+            }
+            h.titleView.setText(displayTitles.get(position));
+            return convertView;
+        }
+    }
+
+    private static final class RowHolder {
+        final LinearLayout root;
+        final View accentBar;
+        final TextView indexView;
+        final TextView titleView;
+
+        RowHolder(LinearLayout root, View accentBar, TextView indexView, TextView titleView) {
+            this.root = root;
+            this.accentBar = accentBar;
+            this.indexView = indexView;
+            this.titleView = titleView;
+        }
     }
 }

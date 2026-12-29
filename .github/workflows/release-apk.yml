@@ -1,4 +1,4 @@
-name: Release Android APK
+name: Release Eco Music
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build-apk:
+  build-android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +35,7 @@ jobs:
         run: |
           BUILD_TOOLS="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -n1)"
           RAW_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          TAG_NAME="${GITHUB_REF_NAME:-v0.5.0}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
           VER="${TAG_NAME#v}"
           OUT_APK="eco-music-${VER}.apk"
 
@@ -61,19 +61,189 @@ jobs:
           sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
           rm -f release.keystore aligned.apk
 
-      - name: Upload APK artifact
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: eco-music-apk
+          name: release-android
           path: |
             eco-music-*.apk
             eco-music-*.apk.sha256
 
-      - name: Publish GitHub Release (latest tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux runtime test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopus0 libpcre2-8-0 fonts-noto-cjk
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test & build Linux x86_64 release
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Package Linux x86_64 artifacts
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          VER="${TAG_NAME#v}"
+          OUT_BIN="eco-music-${VER}-x86_64"
+          OUT_TAR="eco-music-${VER}-linux-x86_64.tar.gz"
+          cp target/release/eco-music "$OUT_BIN"
+          chmod +x "$OUT_BIN"
+          sha256sum "$OUT_BIN" > "${OUT_BIN}.sha256"
+
+          STAGE="eco-music-${VER}-linux-x86_64"
+          mkdir -p "$STAGE/icons"
+          cp target/release/eco-music "$STAGE/eco-music"
+          cp dev.sapi.eco-music.desktop LICENSE README.md "$STAGE/"
+          cp assets/icons/eco-music-*.png "$STAGE/icons/"
+          tar -czf "$OUT_TAR" "$STAGE"
+          sha256sum "$OUT_TAR" > "${OUT_TAR}.sha256"
+          rm -rf "$STAGE"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            eco-music-*-x86_64
+            eco-music-*-x86_64.sha256
+            eco-music-*-linux-x86_64.tar.gz
+            eco-music-*-linux-x86_64.tar.gz.sha256
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test & build macOS Apple Silicon release
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Package macOS artifact
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          VER="${TAG_NAME#v}"
+          ARCH="$(uname -m)"
+          OUT_TAR="eco-music-${VER}-macos-${ARCH}.tar.gz"
+          STAGE="eco-music-${VER}-macos-${ARCH}"
+          mkdir -p "$STAGE"
+          cp target/release/eco-music "$STAGE/eco-music"
+          cp LICENSE README.md "$STAGE/"
+          tar -czf "$OUT_TAR" "$STAGE"
+          shasum -a 256 "$OUT_TAR" > "${OUT_TAR}.sha256"
+          rm -rf "$STAGE"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            eco-music-*-macos-*.tar.gz
+            eco-music-*-macos-*.tar.gz.sha256
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test & build Windows x86_64 release
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.5.2" }
+          $ver = $tag.TrimStart("v")
+          $stage = "eco-music-$ver-windows-x86_64"
+          $zip = "$stage.zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/eco-music.exe" "$stage/eco-music.exe"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii "$zip.sha256"
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            eco-music-*-windows-x86_64.zip
+            eco-music-*-windows-x86_64.zip.sha256
+
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build iPadOS/iOS app (unsigned)
+        run: |
+          xcodebuild \
+            -project ios/EcoMusic.xcodeproj \
+            -scheme EcoMusic \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          VER="${TAG_NAME#v}"
+          OUT_IPA="EcoMusic-${VER}-ipados-unsigned.ipa"
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/EcoMusic.app"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr "$OUT_IPA" Payload
+          shasum -a 256 "$OUT_IPA" > "${OUT_IPA}.sha256"
+          rm -rf Payload
+
+      - name: Upload iPadOS/iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: |
+            EcoMusic-*-ipados-unsigned.ipa
+            EcoMusic-*-ipados-unsigned.ipa.sha256
+
+  publish-release:
+    needs: [build-android, build-linux, build-macos, build-windows, build-ios]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success' && needs.build-linux.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            eco-music-*.apk
-            eco-music-*.apk.sha256
+          files: release-assets/*
