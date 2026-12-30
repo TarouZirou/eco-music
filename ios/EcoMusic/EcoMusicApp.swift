@@ -122,7 +122,7 @@ private struct LibraryView: View {
                             if let link {
                                 online(link)
                             } else if !local.tracks.isEmpty {
-                                LocalControls(player: local)
+                                LocalControls(player: local, shortcutsEnabled: !editing)
                             } else {
                                 WelcomeView { picking = true }
                             }

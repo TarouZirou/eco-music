@@ -35,7 +35,7 @@ jobs:
         run: |
           BUILD_TOOLS="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* | sort -V | tail -n1)"
           RAW_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.3}"
           VER="${TAG_NAME#v}"
           OUT_APK="eco-music-${VER}.apk"
 
@@ -90,7 +90,7 @@ jobs:
       - name: Package Linux x86_64 artifacts
         shell: bash
         run: |
-          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.3}"
           VER="${TAG_NAME#v}"
           OUT_BIN="eco-music-${VER}-x86_64"
           OUT_TAR="eco-music-${VER}-linux-x86_64.tar.gz"
@@ -133,7 +133,7 @@ jobs:
       - name: Package macOS artifact
         shell: bash
         run: |
-          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.3}"
           VER="${TAG_NAME#v}"
           ARCH="$(uname -m)"
           OUT_TAR="eco-music-${VER}-macos-${ARCH}.tar.gz"
@@ -169,7 +169,7 @@ jobs:
       - name: Package Windows artifact
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.5.2" }
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.5.3" }
           $ver = $tag.TrimStart("v")
           $stage = "eco-music-$ver-windows-x86_64"
           $zip = "$stage.zip"
@@ -210,7 +210,7 @@ jobs:
       - name: Package unsigned IPA
         shell: bash
         run: |
-          TAG_NAME="${GITHUB_REF_NAME:-v0.5.2}"
+          TAG_NAME="${GITHUB_REF_NAME:-v0.5.3}"
           VER="${TAG_NAME#v}"
           OUT_IPA="EcoMusic-${VER}-ipados-unsigned.ipa"
           APP_PATH="ios/build/Build/Products/Release-iphoneos/EcoMusic.app"

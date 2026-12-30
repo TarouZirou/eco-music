@@ -73,6 +73,14 @@ public final class SetExpr {
         String trimmed = input.trim();
         if (trimmed.isEmpty()) throw new IllegalArgumentException("Empty input");
 
+        // Single Android SAF content:// URI may contain spaces, '-', '&', or parentheses in document IDs.
+        if (trimmed.startsWith("content://") && !trimmed.contains(" | ") && !trimmed.contains(" & ")) {
+            try {
+                Urls.ParsedInput single = Urls.classifyInput(trimmed);
+                return new SetExpr(trimmed, single);
+            } catch (IllegalArgumentException ignored) { }
+        }
+
         if (!trimmed.startsWith("(") && !containsOperator(trimmed)) {
             try {
                 Urls.ParsedInput single = Urls.classifyInput(trimmed);
@@ -105,6 +113,8 @@ public final class SetExpr {
             || s.contains("&(");
     }
 
+    private static final int MAX_PAREN_DEPTH = 32;
+
     private static List<Token> tokenize(String s) {
         List<Token> tokens = new ArrayList<>();
         int len = s.length();
@@ -119,6 +129,9 @@ public final class SetExpr {
             }
             if (c == '(') {
                 depth++;
+                if (depth > MAX_PAREN_DEPTH) {
+                    throw new IllegalArgumentException("Parenthesis nesting too deep");
+                }
                 tokens.add(new Token(TokKind.LPAREN, "("));
                 i++;
                 continue;

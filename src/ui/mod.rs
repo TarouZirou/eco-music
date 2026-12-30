@@ -84,6 +84,8 @@ pub struct EcoMusic {
 	load_more_thread: Option<std::thread::JoinHandle<()>>,
 	stick_to_bottom_on_append: bool,
 	scroll_to_bottom_once: bool,
+	scroll_to_selected_once: bool,
+	last_list_scroll_y: f32,
 	search_query: String,
 	search_case_sensitive: bool,
 	search_error: Option<String>,
@@ -100,6 +102,7 @@ pub struct EcoMusic {
 	cancel: Arc<AtomicBool>,
 	extraction_thread: Option<std::thread::JoinHandle<()>>,
 	selected: Option<usize>,
+	playing_track_key: Option<String>,
 	now: String,
 	now_is_placeholder: bool,
 	status: StatusState,
@@ -156,6 +159,8 @@ impl EcoMusic {
 			load_more_thread: None,
 			stick_to_bottom_on_append: false,
 			scroll_to_bottom_once: false,
+			scroll_to_selected_once: false,
+			last_list_scroll_y: 0.0,
 			search_query: String::new(),
 			search_case_sensitive: false,
 			search_error: None,
@@ -172,6 +177,7 @@ impl EcoMusic {
 			cancel: Arc::new(AtomicBool::new(false)),
 			extraction_thread: None,
 			selected: None,
+			playing_track_key: None,
 			now: tr.now_placeholder.into(),
 			now_is_placeholder: true,
 			status: if tools_ok {
@@ -289,6 +295,7 @@ impl EcoMusic {
 		}
 		self.playback_active = false;
 		self.paused = false;
+		self.playing_track_key = None;
 		self.scrub_pos = None;
 		self.ab_start = None;
 		self.ab_end = None;
@@ -534,6 +541,7 @@ impl EcoMusic {
 		self.now = first.title.as_ref().to_owned();
 		self.now_is_placeholder = false;
 		let first_key = first.key();
+		self.playing_track_key = Some(first_key.clone());
 		let first_thumb = first.thumbnail_url();
 		let queue: Vec<Track> = order.into_iter().map(|i| self.tracks[i].clone()).collect();
 		if let Some(thumb) = first_thumb {
@@ -613,6 +621,7 @@ impl EcoMusic {
 		self.now = first.title.as_ref().to_owned();
 		self.now_is_placeholder = false;
 		let first_key = first.key();
+		self.playing_track_key = Some(first_key.clone());
 		if let Some(thumb) = first.thumbnail_url() {
 			self.request_thumbnail(first_key, thumb);
 		} else {
@@ -769,6 +778,22 @@ impl EcoMusic {
 		self.apply_mpv_ab_loop(handle, self.active_ab_range());
 	}
 
+	fn cycle_repeat_mode(&mut self) {
+		self.repeat = self.repeat.next();
+		if self.repeat == RepeatMode::AbLoop && self.playback_active && self.duration > 0.5 {
+			if self.ab_start.is_none() && self.ab_end.is_none() {
+				self.ab_start = Some(0.0);
+				self.ab_end = Some(self.duration);
+			} else if self.ab_start.is_some() && self.ab_end.is_none() {
+				self.ab_end = Some(self.duration);
+			} else if self.ab_start.is_none() && self.ab_end.is_some_and(|b| b > 0.2) {
+				self.ab_start = Some(0.0);
+			}
+		}
+		self.set_repeat();
+		self.persist_settings();
+	}
+
 	fn set_repeat(&self) {
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => {
@@ -809,7 +834,8 @@ impl EcoMusic {
 		self.persist_settings();
 	}
 
-	fn transport_prev(&self) {
+	fn transport_prev(&mut self) {
+		self.clear_ab_points();
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.prev(),
 			#[cfg(unix)]
@@ -832,7 +858,8 @@ impl EcoMusic {
 		}
 	}
 
-	fn transport_next(&self) {
+	fn transport_next(&mut self) {
+		self.clear_ab_points();
 		match &self.backend {
 			Some(PlaybackBackend::Native(engine)) => engine.next(),
 			#[cfg(unix)]
@@ -953,6 +980,11 @@ impl EcoMusic {
 				}
 				self.loaded_url = url;
 				self.loaded_title = title.clone();
+				self.bookmark_sel = self
+					.bookmarks
+					.iter()
+					.position(|b| b.url == self.loaded_url)
+					.unwrap_or(usize::MAX);
 				self.tracks = tracks;
 				self.next_cursor = next_cursor;
 				self.total_hint = total_hint;
@@ -1070,6 +1102,14 @@ impl EcoMusic {
 								map.get("key").and_then(Value::as_str),
 								map.get("url").and_then(Value::as_str),
 							) {
+							if self
+								.playing_track_key
+								.as_deref()
+								.is_some_and(|prev| prev != key)
+							{
+								self.clear_ab_points();
+							}
+							self.playing_track_key = Some(key.to_owned());
 							self.request_thumbnail(key.to_owned(), url.to_owned());
 						}
 					}
@@ -1078,8 +1118,17 @@ impl EcoMusic {
 							&& let Some(id) = urls::video_id_from_url(path)
 						{
 							let id_s = std::str::from_utf8(&id).unwrap_or("");
+							let key = format!("yt:{id_s}");
+							if self
+								.playing_track_key
+								.as_deref()
+								.is_some_and(|prev| prev != key)
+							{
+								self.clear_ab_points();
+							}
+							self.playing_track_key = Some(key.clone());
 							if let Some(url) = urls::thumbnail_url(id_s) {
-								self.request_thumbnail(format!("yt:{id_s}"), url);
+								self.request_thumbnail(key, url);
 							}
 						}
 					}
@@ -1119,6 +1168,7 @@ impl EcoMusic {
 			Some("idle") => {
 				self.playback_active = false;
 				self.paused = false;
+				self.playing_track_key = None;
 				self.scrub_pos = None;
 				self.ab_start = None;
 				self.ab_end = None;
@@ -1161,6 +1211,12 @@ impl EcoMusic {
 		}
 
 		if ctx.egui_wants_keyboard_input() {
+			// フォーカス中のコントロールから Esc で抜けてグローバル操作へ戻せるようにする
+			if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+				&& let Some(id) = ctx.memory(|m| m.focused())
+			{
+				ctx.memory_mut(|m| m.surrender_focus(id));
+			}
 			return false;
 		}
 
@@ -1231,6 +1287,7 @@ impl EcoMusic {
 				} else {
 					next_vis
 				});
+				self.scroll_to_selected_once = true;
 			}
 		}
 
@@ -1264,9 +1321,7 @@ impl EcoMusic {
 			self.persist_settings();
 		}
 		if key_r {
-			self.repeat = self.repeat.next();
-			self.set_repeat();
-			self.persist_settings();
+			self.cycle_repeat_mode();
 		}
 		if lbrack {
 			self.set_ab_point(true);
@@ -1336,19 +1391,21 @@ impl EcoMusic {
 	fn show_error_modal(&mut self, ui: &mut egui::Ui) {
 		if let Some(message) = self.error_popup.clone() {
 			let tr = self.tr();
-			// 背景スクリムでダイアログ前景のコントラストと視認性を確実に確保
+			// 背景スクリムを独立 Area で配置し、背後のクリック透過を完全に遮断する
 			let vp = theme::snap_rect(ui.ctx().content_rect());
-			ui.ctx()
-				.layer_painter(egui::LayerId::new(
-					egui::Order::Middle,
-					egui::Id::new("error_modal_scrim"),
-				))
-				.rect_filled(
-					vp,
-					egui::CornerRadius::ZERO,
-					egui::Color32::from_black_alpha(96),
-				);
+			egui::Area::new(egui::Id::new("error_modal_scrim"))
+				.order(egui::Order::Middle)
+				.fixed_pos(vp.min)
+				.show(ui.ctx(), |ui| {
+					let (rect, _) = ui.allocate_exact_size(vp.size(), egui::Sense::click_and_drag());
+					ui.painter().rect_filled(
+						rect,
+						egui::CornerRadius::ZERO,
+						egui::Color32::from_black_alpha(96),
+					);
+				});
 			egui::Window::new(tr.err_title)
+				.order(egui::Order::Foreground)
 				.title_bar(false)
 				.collapsible(false)
 				.resizable(false)
@@ -1491,14 +1548,12 @@ impl EcoMusic {
 						RepeatMode::AbLoop => (theme::Icon::RepeatAb, true, tr.tip_repeat_ab),
 					};
 					if theme::icon_button(ui, rep_icon, rep_active, btn_sz, rep_tip).clicked() {
-						self.repeat = self.repeat.next();
-						self.set_repeat();
-						self.persist_settings();
+						self.cycle_repeat_mode();
 					}
 
 					theme::etched_vseparator(ui, btn_sz.y);
 
-					// 🔊/🔇 ミュートボタン + 音量スライダー + %表示
+					// 🔊/🔇 ミュートボタン + 音量スライダー + %表示（行残幅に合わせて伸縮し 460px でも同一行に収める）
 					let muted = self.volume <= 0.001;
 					let vol_icon = if muted {
 						theme::Icon::VolumeMuted
@@ -1510,7 +1565,9 @@ impl EcoMusic {
 					{
 						self.toggle_mute();
 					}
-					let slider_w = (ui.available_width() - 48.0).clamp(64.0, 120.0).floor();
+					let pct_w = (ui.text_style_height(&egui::TextStyle::Body) * 2.6).ceil().max(38.0);
+					let rem_w = (ui.max_rect().right() - ui.cursor().left() - pct_w - 8.0).floor();
+					let slider_w = rem_w.clamp(56.0, 120.0);
 					if theme::legacy_volume_slider(ui, &mut self.volume, slider_w, tr.tip_volume)
 						.changed()
 					{
@@ -1555,7 +1612,7 @@ impl EcoMusic {
 					// 右側: 凹 LCD ウィンドウ（曲名・時刻・インタラクティブ LED シークバー）
 					let lcd_w = ui.available_width().max(60.0).floor();
 					let line_h = ui.text_style_height(&egui::TextStyle::Body);
-					let lcd_h = thumb_outer.y.max((line_h * 2.0 + 30.0).ceil());
+					let lcd_h = thumb_outer.y.max((line_h * 2.0 + 40.0).ceil());
 					let (lcd_rect, _) =
 						ui.allocate_exact_size(egui::vec2(lcd_w, lcd_h), egui::Sense::hover());
 					let lcd_rect = theme::snap_rect(lcd_rect);
@@ -1789,7 +1846,7 @@ impl EcoMusic {
 					);
 				});
 
-				// 1段目: 登録済みリスト選択 + 言語切替セレクタ
+				// 1段目: 登録済みリスト選択 + 言語切替セレクタ（長大タイトルでも厳密な最大幅でクリップし言語欄と重ならない）
 				let selected_text = self
 					.bookmarks
 					.get(self.bookmark_sel)
@@ -1797,36 +1854,53 @@ impl EcoMusic {
 					.unwrap_or_else(|| tr.select_bookmark.into());
 				let mut pick = self.bookmark_sel;
 				let mut new_lang = self.lang;
+				let panel_w = ui.available_width().max(80.0).floor();
+				let lang_w = (ui.text_style_height(&egui::TextStyle::Body) * 2.5 + 34.0)
+					.ceil()
+					.max(66.0);
+				let combo_w = (panel_w - lang_w - 6.0).max(100.0).floor();
+				let combo_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).ceil();
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-					ui.add_enabled_ui(!self.busy, |ui| {
-						let combo_w = (ui.available_width() - 88.0).clamp(130.0, 420.0).floor();
-						let resp = egui::ComboBox::from_id_salt("bookmarks")
-							.selected_text(selected_text)
-							.width(combo_w)
-							.show_ui(ui, |ui| {
-								for (i, b) in self.bookmarks.iter().enumerate() {
-									ui.selectable_value(&mut pick, i, &b.title);
-								}
-							})
-							.response
-							.on_hover_cursor(egui::CursorIcon::PointingHand);
-						paint_combo_top_left_bevel(ui.painter(), resp.rect);
-					});
-					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						let lang_resp = egui::ComboBox::from_id_salt("language")
-							.selected_text(self.lang.short_code())
-							.width(72.0)
-							.show_ui(ui, |ui| {
-								for l in Lang::ALL {
-									ui.selectable_value(&mut new_lang, l, l.native_name());
-								}
-							})
-							.response
-							.on_hover_cursor(egui::CursorIcon::PointingHand)
-							.on_hover_text(tr.tip_language);
-						paint_combo_top_left_bevel(ui.painter(), lang_resp.rect);
-					});
+					ui.allocate_ui_with_layout(
+						egui::vec2(combo_w, combo_h),
+						egui::Layout::left_to_right(egui::Align::Center),
+						|ui| {
+							ui.set_max_width(combo_w);
+							ui.add_enabled_ui(!self.busy, |ui| {
+								let resp = egui::ComboBox::from_id_salt("bookmarks")
+									.selected_text(selected_text)
+									.width(combo_w)
+									.truncate()
+									.show_ui(ui, |ui| {
+										for (i, b) in self.bookmarks.iter().enumerate() {
+											ui.selectable_value(&mut pick, i, &b.title);
+										}
+									})
+									.response
+									.on_hover_cursor(egui::CursorIcon::PointingHand);
+								paint_combo_top_left_bevel(ui.painter(), resp.rect);
+							});
+						},
+					);
+					ui.allocate_ui_with_layout(
+						egui::vec2(lang_w, combo_h),
+						egui::Layout::right_to_left(egui::Align::Center),
+						|ui| {
+							let lang_resp = egui::ComboBox::from_id_salt("language")
+								.selected_text(self.lang.short_code())
+								.width(lang_w)
+								.show_ui(ui, |ui| {
+									for l in Lang::ALL {
+										ui.selectable_value(&mut new_lang, l, l.native_name());
+									}
+								})
+								.response
+								.on_hover_cursor(egui::CursorIcon::PointingHand)
+								.on_hover_text(tr.tip_language);
+							paint_combo_top_left_bevel(ui.painter(), lang_resp.rect);
+						},
+					);
 				});
 				if new_lang != self.lang {
 					self.lang = new_lang;
@@ -1929,18 +2003,22 @@ impl EcoMusic {
 				// 検索バー（PCRE 正規表現 + 大文字小文字切替 Aa + クリア × + 凹バッジ一致件数）
 				self.ensure_filter_up_to_date();
 				let tr = self.tr();
-				let search_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).ceil().max(26.0);
+				let line_h_s = ui.text_style_height(&egui::TextStyle::Body);
+				let search_h = (line_h_s + 8.0).ceil().max(26.0);
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
 					let has_query = !self.search_query.is_empty();
 					let has_more_btn = has_query && self.next_cursor.is_some() && !self.loading_more;
-					let badge_w = 56.0_f32;
-					let right_reserved = 30.0
+					let aa_w = (line_h_s * 1.9).ceil().max(28.0);
+					let clear_w = (line_h_s + 20.0).ceil().max(32.0);
+					let more_w = (line_h_s * 3.0 + 20.0).ceil().max(52.0);
+					let badge_w = (line_h_s * 4.4).ceil().max(64.0);
+					let right_reserved = aa_w
 						+ badge_w
-						+ 10.0
-						+ if has_query { 34.0 } else { 0.0 }
-						+ if has_more_btn { 48.0 } else { 0.0 };
-					let box_w = (ui.available_width() - right_reserved).max(72.0).floor();
+						+ 12.0
+						+ if has_query { clear_w + 5.0 } else { 0.0 }
+						+ if has_more_btn { more_w + 5.0 } else { 0.0 };
+					let box_w = (panel_w - right_reserved).max(60.0).floor();
 					let (s_rect, _) =
 						ui.allocate_exact_size(egui::vec2(box_w, search_h), egui::Sense::hover());
 					let s_rect = theme::snap_rect(s_rect);
@@ -1976,7 +2054,7 @@ impl EcoMusic {
 
 					// 大文字・小文字区別トグル（Aa）
 					let (aa_rect, aa_resp) = ui.allocate_exact_size(
-						egui::vec2(28.0, search_h),
+						egui::vec2(aa_w, search_h),
 						egui::Sense::click(),
 					);
 					let aa_resp = aa_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2039,8 +2117,9 @@ impl EcoMusic {
 					}
 
 					// 一致件数または PCRE 構文エラー表示（凹セルで右端整列）
+					let meta_w = ui.available_width().clamp(36.0, badge_w + 24.0).floor();
 					let (meta_rect, meta_resp) = ui.allocate_exact_size(
-						egui::vec2(ui.available_width().max(badge_w).floor(), search_h),
+						egui::vec2(meta_w, search_h),
 						egui::Sense::hover(),
 					);
 					let meta_rect = theme::snap_rect(meta_rect);
@@ -2165,9 +2244,32 @@ impl EcoMusic {
 				let mut jumped_to_bottom = false;
 				if self.scroll_to_bottom_once {
 					self.scroll_to_bottom_once = false;
+					self.scroll_to_selected_once = false;
 					let max_y = (total_rows as f32 * row_height - list_inner.height()).max(0.0);
 					scroll_area = scroll_area.vertical_scroll_offset(max_y);
 					jumped_to_bottom = true;
+				} else if self.scroll_to_selected_once {
+					self.scroll_to_selected_once = false;
+					if let Some(sel) = self.selected {
+						let vis_pos = if search_active {
+							self.filtered_indices.iter().position(|&idx| idx == sel)
+						} else if sel < visible_len {
+							Some(sel)
+						} else {
+							None
+						};
+						if let Some(vis_i) = vis_pos {
+							let row_top = vis_i as f32 * row_height;
+							let row_bot = row_top + row_height;
+							let vh = list_inner.height().max(row_height);
+							if row_top < self.last_list_scroll_y {
+								scroll_area = scroll_area.vertical_scroll_offset(row_top);
+							} else if row_bot > self.last_list_scroll_y + vh {
+								scroll_area =
+									scroll_area.vertical_scroll_offset((row_bot - vh).max(0.0));
+							}
+						}
+					}
 				}
 
 				let selected = self.selected;
@@ -2229,8 +2331,13 @@ impl EcoMusic {
 							let is_selected = selected == Some(real_i);
 							let track_title = self.tracks[real_i].title.as_ref();
 							let is_playing_row = show_playing
-								&& (self.now == track_title
-									|| self.now.starts_with(track_title));
+								&& if let Some(pk) = &self.playing_track_key {
+									self.tracks[real_i].key() == *pk
+								} else {
+									self.now == track_title
+										|| (self.now.starts_with(track_title)
+											&& self.now[track_title.len()..].starts_with(" - "))
+								};
 							let (row_rect, response) = ui.allocate_exact_size(
 								egui::vec2(row_w, row_height),
 								egui::Sense::click(),
@@ -2344,6 +2451,7 @@ impl EcoMusic {
 				let viewport_h = scroll_out.inner_rect.height();
 				let content_h = (visible_len as f32) * row_height;
 				let offset_y = scroll_out.state.offset.y;
+				self.last_list_scroll_y = offset_y;
 				let at_very_bottom =
 					content_h > viewport_h && (offset_y + viewport_h >= content_h - row_height * 1.5);
 
@@ -2584,6 +2692,8 @@ mod tests {
 			load_more_thread: None,
 			stick_to_bottom_on_append: false,
 			scroll_to_bottom_once: false,
+			scroll_to_selected_once: false,
+			last_list_scroll_y: 0.0,
 			search_query: String::new(),
 			search_case_sensitive: false,
 			search_error: None,
@@ -2600,6 +2710,7 @@ mod tests {
 			cancel: Arc::new(AtomicBool::new(false)),
 			extraction_thread: None,
 			selected: None,
+			playing_track_key: None,
 			now: title.clone(),
 			now_is_placeholder: false,
 			status: StatusState::Raw(title),
@@ -2994,6 +3105,287 @@ mod tests {
 		assert_eq!(app.repeat, RepeatMode::Off);
 		render(&mut app, size, vec![key(egui::Key::R)]);
 		assert_eq!(app.repeat, RepeatMode::All);
+	}
+
+	#[test]
+	fn playtest_regressions_modal_focus_scroll_bookmark_prefix_ab_and_layout() {
+		let dump_dir = std::env::var_os("ECO_DUMP_PLAYTEST_DIR").map(PathBuf::from);
+		if let Some(d) = &dump_dir {
+			let _ = std::fs::create_dir_all(d);
+		}
+		let dump_ppm = |app: &mut EcoMusic, size: egui::Vec2, name: &str| -> egui::FullOutput {
+			let ppp = 2.0_f32;
+			let bw = (size.x * ppp) as usize;
+			let bh = (size.y * ppp) as usize;
+			let mut fb = vec![0u32; bw * bh];
+			let mut renderer = sw_render::SwRenderer::new();
+			let mut last_out = None;
+			for _ in 0..3 {
+				let mut raw = egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+					..Default::default()
+				};
+				raw.viewports
+					.entry(egui::ViewportId::ROOT)
+					.or_default()
+					.native_pixels_per_point = Some(ppp);
+				let mut output = app.ctx.clone().run_ui(raw, |ui| app.show_ui(ui));
+				renderer.update_textures(&mut output.textures_delta);
+				let prims = app.ctx.tessellate(output.shapes.clone(), ppp);
+				let clear = app.ctx.global_style().visuals.panel_fill;
+				renderer.paint(&mut fb, bw, bh, ppp, clear, &prims);
+				renderer.free_textures(&mut output.textures_delta);
+				last_out = Some(output);
+			}
+			if let Some(d) = &dump_dir {
+				let mut ppm = format!("P6\n{bw} {bh}\n255\n").into_bytes();
+				ppm.reserve(bw * bh * 3);
+				for px in &fb {
+					ppm.push(((px >> 16) & 0xff) as u8);
+					ppm.push(((px >> 8) & 0xff) as u8);
+					ppm.push((px & 0xff) as u8);
+				}
+				std::fs::write(d.join(name), ppm).unwrap();
+			}
+			last_out.unwrap()
+		};
+
+		let key = |k: egui::Key| egui::Event::Key {
+			key: k,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+
+		// 1. Error modal scrim blocks background click-through
+		{
+			let mut app = fixture(egui::Context::default(), 20);
+			let size = egui::vec2(460.0, 470.0);
+			render(&mut app, size, vec![]);
+			let out = render(&mut app, size, vec![]);
+			let row_pos = out
+				.shapes
+				.iter()
+				.find_map(|s| {
+					if let egui::epaint::Shape::Text(t) = &s.shape
+						&& t.galley.text().starts_with("Track 0:")
+					{
+						Some(t.pos + egui::vec2(10.0, 4.0))
+					} else {
+						None
+					}
+				})
+				.unwrap();
+			app.error_popup = Some(app.tr().err_invalid_input.into());
+			dump_ppm(&mut app, size, "ui_error_modal_460x470.ppm");
+			for pressed in [true, false] {
+				render(
+					&mut app,
+					size,
+					vec![
+						egui::Event::PointerMoved(row_pos),
+						egui::Event::PointerButton {
+							pos: row_pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+			assert_eq!(app.selected, None, "click must not leak through error modal scrim");
+		}
+
+		// 2. Keyboard ArrowDown smoothly scrolls track list to keep selection visible
+		{
+			let mut app = fixture(egui::Context::default(), 200);
+			let size = egui::vec2(460.0, 470.0);
+			render(&mut app, size, vec![]);
+			for _ in 0..40 {
+				render(&mut app, size, vec![key(egui::Key::ArrowDown)]);
+			}
+			let out = render(&mut app, size, vec![]);
+			let track39_visible = out.shapes.iter().any(|s| {
+				matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text().starts_with("Track 39:"))
+			});
+			assert_eq!(app.selected, Some(39));
+			assert!(track39_visible, "selected row 39 must be scrolled into view");
+		}
+
+		// 3. Loading a different URL clears stale bookmark selection
+		{
+			let mut app = fixture(egui::Context::default(), 2);
+			app.bookmark_sel = 0;
+			app.handle_event(EcoEvent::Loaded {
+				token: app.generation,
+				url: "https://www.youtube.com/playlist?list=PLdifferent123".into(),
+				title: "Completely Different List".into(),
+				tracks: vec![Track::new("11111111111", "Other").unwrap()],
+				is_single_track: false,
+				next_cursor: None,
+				total_hint: Some(1),
+			});
+			assert_eq!(app.bookmark_sel, usize::MAX, "stale bookmark_sel must reset on new URL");
+		}
+
+		// 4. Now-playing indicator does not falsely collide on title prefixes
+		{
+			let mut app = fixture(egui::Context::default(), 0);
+			app.tracks = vec![
+				Track::new("11111111111", "Echo").unwrap(),
+				Track::new("22222222222", "Echo (Live)").unwrap(),
+			];
+			app.playback_active = true;
+			app.now = "Echo (Live)".into();
+			app.now_is_placeholder = false;
+			let out = render(&mut app, egui::vec2(660.0, 610.0), vec![]);
+			let playing_arrows = out
+				.shapes
+				.iter()
+				.filter(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == ">"))
+				.count();
+			assert_eq!(playing_arrows, 1, "only exact matching playing track must show '>'");
+		}
+
+		// 5. Cycling into AbLoop initializes full track A-B markers when unset
+		{
+			let mut app = fixture(egui::Context::default(), 2);
+			app.playback_active = true;
+			app.duration = 200.0;
+			app.position = 40.0;
+			app.repeat = RepeatMode::One;
+			render(&mut app, egui::vec2(660.0, 610.0), vec![key(egui::Key::R)]);
+			assert_eq!(app.repeat, RepeatMode::AbLoop);
+			assert_eq!(app.ab_start, Some(0.0));
+			assert_eq!(app.ab_end, Some(200.0));
+		}
+
+		// 6. Long bookmark title must NOT blow up window width: empty state, search controls, and 70% stay inside 460px!
+		{
+			let mut app = fixture(egui::Context::default(), 0);
+			app.now = app.tr().now_placeholder.into();
+			app.now_is_placeholder = true;
+			app.status = StatusState::Ready;
+			app.position = 0.0;
+			app.duration = 0.0;
+			let size = egui::vec2(460.0, 470.0);
+			let out = dump_ppm(&mut app, size, "ui_empty_460x470.ppm");
+			let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+			let empty_hint_visible = out.shapes.iter().any(|s| {
+				if let egui::epaint::Shape::Text(t) = &s.shape
+					&& t.galley.text().contains("URL")
+					&& t.pos.y > 160.0
+					&& t.pos.y < 340.0
+				{
+					vp.contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+				} else {
+					false
+				}
+			});
+			assert!(empty_hint_visible, "empty state hint must stay centered inside 460px viewport");
+			let lang_visible = out.shapes.iter().any(|s| {
+				if let egui::epaint::Shape::Text(t) = &s.shape && t.galley.text() == "JA" {
+					let b = t.galley.rect.translate(t.pos.to_vec2());
+					vp.contains_rect(b) && b.min.x > 360.0
+				} else {
+					false
+				}
+			});
+			assert!(lang_visible, "language ComboBox 'JA' must be cleanly visible on the right without overlap");
+		}
+		{
+			let ctx = egui::Context::default();
+			ctx.global_style_mut(|s| s.override_font_id = Some(egui::FontId::proportional(20.0)));
+			let mut app = fixture(ctx, 5000);
+			app.search_query = "Track 1".into();
+			app.filter_dirty = true;
+			app.next_cursor = Some(PageCursor::Buffered { remaining: vec![] });
+			let size = egui::vec2(460.0, 470.0);
+			let out = dump_ppm(&mut app, size, "ui_search_torture_460x470_20px.ppm");
+			let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+			for label in ["Aa", "1111/5000"] {
+				let ok = out.shapes.iter().any(|s| {
+					if let egui::epaint::Shape::Text(t) = &s.shape && t.galley.text() == label {
+						vp.contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+					} else {
+						false
+					}
+				});
+				assert!(ok, "search control {label:?} clipped outside 460x470 @ 20px");
+			}
+		}
+		{
+			let mut app = fixture(egui::Context::default(), 5);
+			app.playback_active = true;
+			app.backend = Some(PlaybackBackend::Native(AudioEngine::start(
+				app.event_tx.clone(),
+				app.wake.clone(),
+				0.7,
+			)));
+			app.position = 7425.0;
+			app.duration = 10800.0;
+			app.ab_start = Some(3665.0);
+			app.ab_end = Some(7325.0);
+			app.repeat = RepeatMode::AbLoop;
+			let size = egui::vec2(460.0, 470.0);
+			let out = dump_ppm(&mut app, size, "ui_lcd_ab_torture_460x470.ppm");
+			let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+			let pct_on_transport_row = out.shapes.iter().any(|s| {
+				if let egui::epaint::Shape::Text(t) = &s.shape && t.galley.text().contains("70%") {
+					let b = t.galley.rect.translate(t.pos.to_vec2());
+					vp.contains_rect(b) && b.min.y < 365.0
+				} else {
+					false
+				}
+			});
+			assert!(pct_on_transport_row, "70% should stay on the same transport row at 460px");
+			app.shutdown();
+		}
+	}
+
+	#[test]
+	fn sbtm_regressions_all_locales_fit_and_track_key_change_clears_ab_loop() {
+		// Verify all 9 locales render without clipping at minimum 460x470 viewport
+		for lang in Lang::ALL {
+			let mut app = fixture(egui::Context::default(), 0);
+			app.lang = lang;
+			app.now = app.tr().now_placeholder.into();
+			app.now_is_placeholder = true;
+			app.status = StatusState::Ready;
+			let size = egui::vec2(460.0, 470.0);
+			render(&mut app, size, vec![]);
+			let out = render(&mut app, size, vec![]);
+			let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+			for s in &out.shapes {
+				if let egui::epaint::Shape::Text(t) = &s.shape {
+					let b = t.galley.rect.translate(t.pos.to_vec2());
+					assert!(
+						b.max.x <= vp.max.x + 1.5 && b.max.y <= vp.max.y + 1.5,
+						"locale {lang:?} text {:?} clipped outside {size:?}: {b:?}",
+						t.galley.text()
+					);
+				}
+			}
+		}
+
+		// BUG-E7: switching to a different track key with identical title must clear stale A-B loop
+		let mut app = fixture(egui::Context::default(), 2);
+		app.playback_active = true;
+		app.duration = 200.0;
+		app.now = "Untitled".into();
+		app.playing_track_key = Some("yt:11111111111".into());
+		app.ab_start = Some(10.0);
+		app.ab_end = Some(50.0);
+		app.repeat = RepeatMode::AbLoop;
+		app.handle_event(EcoEvent::Mpv(json!({
+			"event": "property-change",
+			"name": "thumbnail-url",
+			"data": {"key": "yt:22222222222", "url": "https://i.ytimg.com/vi/22222222222/mqdefault.jpg"}
+		})));
+		assert_eq!(app.ab_start, None, "track key change must clear stale A point");
+		assert_eq!(app.ab_end, None, "track key change must clear stale B point");
+		app.shutdown();
 	}
 
 	#[test]

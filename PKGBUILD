@@ -2,7 +2,7 @@
 # Contributor: TarouZirou <zinnnnnnnnnnnn8@gmail.com>
 
 pkgname=eco-music
-pkgver=0.5.2
+pkgver=0.5.3
 pkgrel=1
 pkgdesc='YouTube / Spotify / Apple Music / SoundCloud / Bandcamp・ローカル音声対応の超省メモリ・多言語レガシーGUIプレーヤー'
 arch=('x86_64' 'aarch64')

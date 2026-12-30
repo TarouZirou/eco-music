@@ -35,13 +35,43 @@ impl SetExpr {
 	}
 
 	/// ブックマーク保存・表示用の正規化文字列表現。
+	/// 複合式内の空白・記号付きローカルパスは再パース可能なよう引用符で保護する。
 	pub fn canonical(&self) -> String {
 		match self {
 			Self::Atom { kind, .. } => kind.canonical(),
-			Self::Union(l, r) => format!("({}) | ({})", l.canonical(), r.canonical()),
-			Self::Intersect(l, r) => format!("({}) & ({})", l.canonical(), r.canonical()),
-			Self::Diff(l, r) => format!("({}) - ({})", l.canonical(), r.canonical()),
-			Self::Xor(l, r) => format!("({}) ^ ({})", l.canonical(), r.canonical()),
+			Self::Union(l, r) => format!("({}) | ({})", l.canonical_nested(), r.canonical_nested()),
+			Self::Intersect(l, r) => {
+				format!("({}) & ({})", l.canonical_nested(), r.canonical_nested())
+			}
+			Self::Diff(l, r) => format!("({}) - ({})", l.canonical_nested(), r.canonical_nested()),
+			Self::Xor(l, r) => format!("({}) ^ ({})", l.canonical_nested(), r.canonical_nested()),
+		}
+	}
+
+	fn canonical_nested(&self) -> String {
+		match self {
+			Self::Atom {
+				kind: InputKind::LocalPath(p),
+				..
+			} => {
+				let s = p.to_string_lossy();
+				let needs_quote = s.chars().any(|c| {
+					c.is_whitespace()
+						|| matches!(c, '(' | ')' | '|' | '&' | '^' | '\\' | '∪' | '∩')
+				});
+				if !needs_quote {
+					s.into_owned()
+				} else if !s.contains('"') {
+					format!("\"{s}\"")
+				} else if !s.contains('\'') {
+					format!("'{s}'")
+				} else if let Ok(uri) = url::Url::from_file_path(p) {
+					uri.to_string()
+				} else {
+					s.into_owned()
+				}
+			}
+			_ => self.canonical(),
 		}
 	}
 }
@@ -63,7 +93,16 @@ pub fn parse_expr(input: &str) -> Result<SetExpr, UrlError> {
 	if trimmed.is_empty() {
 		return Err(UrlError("URL または論理式を入力してください".into()));
 	}
-	// 単一の有効 URL / ローカルパスとしてそのまま解釈可能かつ括弧・演算子を含まない場合は高速経路
+	// 実在する単一のローカルファイル・フォルダパス（` - `, ` & `, `\`, `(`, `)`, `|` 等を含み得る）は
+	// 集合演算子として分割せず、classify_input で対応音声拡張子・ディレクトリ検証を行って返す。
+	if urls::parse_local_path(trimmed).is_some() {
+		let kind = urls::classify_input(trimmed)?;
+		return Ok(SetExpr::Atom {
+			raw: trimmed.to_owned(),
+			kind,
+		});
+	}
+	// 単一の有効 URL としてそのまま解釈可能かつ括弧・演算子を含まない場合は高速経路
 	if !trimmed.starts_with('(')
 		&& !contains_unquoted_operator(trimmed)
 		&& let Ok(kind) = urls::classify_input(trimmed)
@@ -100,6 +139,8 @@ fn contains_unquoted_operator(s: &str) -> bool {
 	false
 }
 
+const MAX_PAREN_DEPTH: usize = 32;
+
 fn tokenize(input: &str) -> Result<Vec<Token>, UrlError> {
 	let chars: Vec<char> = input.chars().collect();
 	let len = chars.len();
@@ -115,6 +156,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, UrlError> {
 		let c = chars[i];
 		if c == '(' {
 			paren_depth += 1;
+			if paren_depth > MAX_PAREN_DEPTH {
+				return Err(UrlError("括弧のネストが深すぎます".into()));
+			}
 			tokens.push(Token::LParen);
 			i += 1;
 			continue;
@@ -537,6 +581,63 @@ mod tests {
 		)
 		.unwrap();
 		assert!(matches!(nested, SetExpr::Diff(_, _)));
+	}
+
+	#[test]
+	fn parses_local_paths_containing_operator_and_paren_characters() {
+		let dir = std::env::temp_dir().join(format!("eco-music-expr-{}", std::process::id()));
+		let _ = std::fs::create_dir_all(&dir);
+		let names = [
+			"Artist - Song (Live).wav",
+			"Simon & Garfunkel - Bridge.flac",
+			"Track A | Track B.mp3",
+		];
+		for name in names {
+			let p = dir.join(name);
+			std::fs::write(&p, b"RIFF").unwrap();
+			let parsed = parse_expr(&p.to_string_lossy()).unwrap_or_else(|e| {
+				panic!("failed to parse existing local file {name:?}: {e}");
+			});
+			assert!(!parsed.is_compound(), "{name:?} must parse as single local Atom");
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn rejects_non_audio_local_files_and_deep_nesting_and_roundtrips_spaced_compound_bookmarks() {
+		let dir = std::env::temp_dir().join(format!("eco-music-sbtm-expr-{}", std::process::id()));
+		let _ = std::fs::create_dir_all(&dir);
+
+		// BUG-E1: non-audio local files must be rejected by parse_expr just like classify_input
+		let txt = dir.join("notes.txt");
+		std::fs::write(&txt, b"hello").unwrap();
+		assert!(
+			parse_expr(&txt.to_string_lossy()).is_err(),
+			"non-audio .txt file must be rejected"
+		);
+
+		// BUG-E2: compound expression with spaced local folders must round-trip via canonical()
+		let d1 = dir.join("My Rock Music");
+		let d2 = dir.join("Jazz & Blues (Live)");
+		std::fs::create_dir_all(&d1).unwrap();
+		std::fs::create_dir_all(&d2).unwrap();
+		let raw = format!("\"{}\" | \"{}\"", d1.display(), d2.display());
+		let parsed = parse_expr(&raw).unwrap();
+		let canon = parsed.canonical();
+		let reparsed = parse_expr(&canon).unwrap_or_else(|e| {
+			panic!("canonical compound expr failed to re-parse: {canon:?} -> {e}");
+		});
+		assert_eq!(reparsed.canonical(), canon);
+
+		// BUG-E3: excessive parenthesis nesting must return Err instead of risking stack overflow
+		let deep = format!(
+			"{}https://youtu.be/abcdefghijk{}",
+			"(".repeat(64),
+			")".repeat(64)
+		);
+		assert!(parse_expr(&deep).is_err(), "excessive paren nesting must be rejected");
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]

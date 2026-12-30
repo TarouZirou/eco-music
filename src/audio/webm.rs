@@ -175,7 +175,7 @@ impl<R: Read> WebmDemuxer<R> {
 	}
 
 	fn parse_info(&mut self, len: u64) -> io::Result<()> {
-		if len as usize > MAX_META_BYTES {
+		if len > MAX_META_BYTES as u64 {
 			return skip_bytes(&mut self.reader, len);
 		}
 		let mut buf = vec![0u8; len as usize];
@@ -206,14 +206,20 @@ impl<R: Read> WebmDemuxer<R> {
 				_ => {}
 			}
 		}
-		if let Some(d) = raw_duration {
-			self.duration_secs = Some(d * (self.timestamp_scale_ns as f64) / 1_000_000_000.0);
+		if let Some(d) = raw_duration
+			&& d.is_finite()
+			&& d > 0.0
+		{
+			let secs = d * (self.timestamp_scale_ns as f64) / 1_000_000_000.0;
+			if secs.is_finite() && secs > 0.0 {
+				self.duration_secs = Some(secs);
+			}
 		}
 		Ok(())
 	}
 
 	fn parse_tracks(&mut self, len: u64) -> io::Result<()> {
-		if len as usize > MAX_META_BYTES {
+		if len > MAX_META_BYTES as u64 {
 			return skip_bytes(&mut self.reader, len);
 		}
 		let mut buf = vec![0u8; len as usize];
@@ -268,7 +274,7 @@ impl<R: Read> WebmDemuxer<R> {
 	}
 
 	fn parse_block(&mut self, len: u64) -> io::Result<()> {
-		if len == 0 || len as usize > MAX_BLOCK_BYTES {
+		if len == 0 || len > MAX_BLOCK_BYTES as u64 {
 			return skip_bytes(&mut self.reader, len);
 		}
 		self.block_buf.resize(len as usize, 0);
@@ -289,7 +295,7 @@ impl<R: Read> WebmDemuxer<R> {
 		let rel_ts = i16::from_be_bytes([cur[0], cur[1]]) as i64;
 		let flags = cur[2];
 		cur = &cur[3..];
-		let abs_ts = (self.cluster_timestamp as i64 + rel_ts).max(0) as f64;
+		let abs_ts = self.cluster_timestamp.saturating_add_signed(rel_ts) as f64;
 		let timestamp_secs = abs_ts * (self.timestamp_scale_ns as f64) / 1_000_000_000.0;
 
 		let lacing = (flags >> 1) & 0x03;
@@ -310,18 +316,25 @@ impl<R: Read> WebmDemuxer<R> {
 				let count = cur[0] as usize + 1;
 				cur = &cur[1..];
 				let mut sizes = Vec::with_capacity(count);
+				let mut used = 0usize;
 				for _ in 0..count - 1 {
 					let mut s = 0usize;
 					while let Some((&b, rest)) = cur.split_first() {
 						cur = rest;
-						s += b as usize;
+						s = match s.checked_add(b as usize) {
+							Some(v) => v,
+							None => return Ok(()),
+						};
 						if b != 255 {
 							break;
 						}
 					}
+					used = match used.checked_add(s) {
+						Some(v) if v <= cur.len() => v,
+						_ => return Ok(()),
+					};
 					sizes.push(s);
 				}
-				let used: usize = sizes.iter().sum();
 				if used <= cur.len() {
 					sizes.push(cur.len() - used);
 					push_laced_frames(&mut self.pending_frames, cur, &sizes, timestamp_secs);
@@ -350,20 +363,38 @@ impl<R: Read> WebmDemuxer<R> {
 				let Some(first) = read_vint_value_slice(&mut cur) else {
 					return Ok(());
 				};
+				let Ok(first_sz) = usize::try_from(first) else {
+					return Ok(());
+				};
 				let mut sizes = Vec::with_capacity(count);
-				let mut prev = first as i64;
-				sizes.push(first as usize);
+				let Ok(mut prev) = i64::try_from(first) else {
+					return Ok(());
+				};
+				let mut used = first_sz;
+				if used > cur.len() {
+					return Ok(());
+				}
+				sizes.push(first_sz);
 				for _ in 1..count - 1 {
 					let Some(delta) = read_signed_vint_slice(&mut cur) else {
 						return Ok(());
 					};
-					prev += delta;
-					if prev < 0 {
+					let Some(next) = prev.checked_add(delta) else {
+						return Ok(());
+					};
+					if next < 0 {
 						return Ok(());
 					}
-					sizes.push(prev as usize);
+					let Ok(next_sz) = usize::try_from(next) else {
+						return Ok(());
+					};
+					used = match used.checked_add(next_sz) {
+						Some(v) if v <= cur.len() => v,
+						_ => return Ok(()),
+					};
+					prev = next;
+					sizes.push(next_sz);
 				}
-				let used: usize = sizes.iter().sum();
 				if used <= cur.len() {
 					sizes.push(cur.len() - used);
 					push_laced_frames(&mut self.pending_frames, cur, &sizes, timestamp_secs);
@@ -603,5 +634,30 @@ mod tests {
 		let f = demux.next_frame().unwrap().unwrap();
 		assert!((f.timestamp_secs - 15.0).abs() < 1e-6);
 		assert_eq!(f.data, vec![0x11, 0x22]);
+	}
+
+	#[test]
+	fn handles_malformed_timestamps_lacing_overflow_and_nonfinite_duration_without_panic() {
+		// BUG-E6a: cluster_timestamp = i64::MAX + positive rel_ts must not panic
+		let mut ts_data = Vec::new();
+		ts_data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0xFF]);
+		ts_data.extend_from_slice(&[0xE7, 0x88, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+		ts_data.extend_from_slice(&[0xA3, 0x85, 0x81, 0x00, 0x64, 0x00, 0xAA]);
+		let mut d = WebmDemuxer::new(&ts_data[..]);
+		let f = d.next_frame().unwrap().unwrap();
+		assert!(f.timestamp_secs.is_finite() && f.timestamp_secs >= 0.0);
+
+		// BUG-E6b: non-finite or negative Duration in Info must be ignored (None)
+		for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -10.0] {
+			let mut info = Vec::new();
+			info.extend_from_slice(&[0x44, 0x89, 0x88]);
+			info.extend_from_slice(&bad_val.to_be_bytes());
+			let mut data = Vec::new();
+			data.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66, 0x80 | info.len() as u8]);
+			data.extend_from_slice(&info);
+			let mut d = WebmDemuxer::new(&data[..]);
+			let _ = d.next_frame();
+			assert_eq!(d.duration_secs, None, "invalid duration {bad_val} must be ignored");
+		}
 	}
 }

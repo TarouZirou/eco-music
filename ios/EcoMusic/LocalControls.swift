@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LocalControls: View {
     @ObservedObject var player: LocalPlayer
+    var shortcutsEnabled: Bool = true
     @State private var scrub: Double?
 
     var body: some View {
@@ -76,7 +77,7 @@ struct LocalControls: View {
                             .retroBevel(sunken: false, cornerRadius: 14)
                     }
                     .accessibilityLabel(player.isPlaying ? "一時停止" : "再生")
-                    .keyboardShortcut(.space, modifiers: [])
+                    .modifier(ConditionalSpaceShortcut(enabled: shortcutsEnabled))
                     .disabled(player.tracks.isEmpty)
 
                     Button(action: player.next) {
@@ -153,5 +154,18 @@ struct LocalControls: View {
     private func clock(_ time: Double) -> String {
         let seconds = Int(max(time, 0))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+private struct ConditionalSpaceShortcut: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.keyboardShortcut(.space, modifiers: [])
+        } else {
+            content
+        }
     }
 }

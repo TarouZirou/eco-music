@@ -147,14 +147,47 @@ public final class Urls {
         return "https://i.ytimg.com/vi/" + videoId + "/mqdefault.jpg";
     }
 
+    static boolean isDisallowedHost(String host) {
+        if (host == null) return true;
+        String h = host.toLowerCase(Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+        if (h.isEmpty() || "localhost".equals(h) || h.endsWith(".local") || h.endsWith(".localhost")
+            || "::1".equals(h) || "::".equals(h)) {
+            return true;
+        }
+        String[] parts = h.split("\\.");
+        if (parts.length == 4) {
+            boolean allNum = true;
+            int[] oct = new int[4];
+            for (int i = 0; i < 4; i++) {
+                try {
+                    int v = Integer.parseInt(parts[i]);
+                    if (v < 0 || v > 255) { allNum = false; break; }
+                    oct[i] = v;
+                } catch (NumberFormatException e) {
+                    allNum = false;
+                    break;
+                }
+            }
+            if (allNum) {
+                return oct[0] == 0 || oct[0] == 10 || oct[0] == 127
+                    || (oct[0] == 169 && oct[1] == 254)
+                    || (oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31)
+                    || (oct[0] == 192 && oct[1] == 168)
+                    || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
+                    || oct[0] >= 224;
+            }
+        }
+        return !h.contains(".");
+    }
+
     public static boolean isSafeHttpsUrl(String raw) {
         if (raw == null || raw.trim().isEmpty()) return false;
         try {
             URI u = URI.create(raw.trim());
             return "https".equalsIgnoreCase(u.getScheme())
                 && u.getUserInfo() == null
-                && u.getHost() != null
-                && u.getHost().contains(".");
+                && !isDisallowedHost(u.getHost());
         } catch (Exception e) {
             return false;
         }
@@ -191,7 +224,7 @@ public final class Urls {
             throw new IllegalArgumentException("Only HTTPS URLs or local URIs are supported");
         }
         String host = u.getHost().toLowerCase(Locale.ROOT);
-        if (!host.contains(".") || host.equals("localhost") || host.endsWith(".local")) {
+        if (isDisallowedHost(host)) {
             throw new IllegalArgumentException("Untrusted host");
         }
 

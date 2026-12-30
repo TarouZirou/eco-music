@@ -1,4 +1,4 @@
-# Eco Music 0.5.2
+# Eco Music 0.5.3
 
 YouTube / YouTube Music、Spotify、Apple Music、SoundCloud、Bandcamp などの音楽共有サイト（単曲リンク・アルバム・再生リスト）およびローカル音声ファイル・フォルダに対応した、Linux / macOS / Windows / Android 用の超省メモリ音楽プレーヤーです。
 ブラウザエンジン・動画表示を使わず音声再生を主眼に設計しつつ、再生中のアートワーク・サムネイルのみを 1 枚ずつ軽量表示します。
@@ -88,7 +88,7 @@ cargo build --release
 最新の `main` ブランチを取得したうえで、リポジトリ直下で実行します。
 
 ```sh
-makepkg -si
+BUILDDIR=/tmp/eco-music-makepkg makepkg -si
 ```
 
 既に `eco-music-0.5.0-1-x86_64.pkg.tar.zst` が手元にある場合は、`sudo pacman -U eco-music-0.5.0-1-x86_64.pkg.tar.zst` でも導入できます。

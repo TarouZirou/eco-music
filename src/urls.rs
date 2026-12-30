@@ -181,6 +181,42 @@ pub fn thumbnail_url(id: &str) -> Option<String> {
 	Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
 }
 
+fn is_disallowed_auto_list(id: &str) -> bool {
+	if id.starts_with("RDCLAK5uy_") {
+		return false; // YouTube Music 公式キュレーション公開再生リスト
+	}
+	id.starts_with("RD") || id.starts_with("UL")
+}
+
+/// ループバック・プライベート・リンクローカル等の内部 IP アドレスへの SSRF 接続を遮断する。
+fn is_disallowed_host(host: &str) -> bool {
+	let h = host.trim_start_matches('[').trim_end_matches(']');
+	if h == "localhost" || h.ends_with(".local") || h.ends_with(".localhost") {
+		return true;
+	}
+	if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+		return match ip {
+			std::net::IpAddr::V4(v4) => {
+				v4.is_loopback()
+					|| v4.is_private()
+					|| v4.is_link_local()
+					|| v4.is_unspecified()
+					|| v4.is_broadcast()
+					|| v4.is_multicast()
+					|| (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+			}
+			std::net::IpAddr::V6(v6) => {
+				v6.is_loopback()
+					|| v6.is_unspecified()
+					|| v6.is_multicast()
+					|| ((v6.segments()[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
+					|| ((v6.segments()[0] & 0xffc0) == 0xfe80) // link-local fe80::/10
+			}
+		};
+	}
+	!h.contains('.')
+}
+
 /// 入力を検証し、正規形 `https://www.youtube.com/playlist?list=<ID>` を返す。
 pub fn playlist_url(value: &str) -> Result<String, UrlError> {
 	let trimmed = value.trim();
@@ -207,7 +243,7 @@ pub fn playlist_url(value: &str) -> Result<String, UrlError> {
 	if !is_playlist_id(id) {
 		return Err(err_no_id());
 	}
-	if id.starts_with("RD") || id.starts_with("UL") {
+	if is_disallowed_auto_list(id) {
 		return Err(err_radio());
 	}
 	Ok(format!("https://www.youtube.com/playlist?list={id}"))
@@ -280,7 +316,7 @@ pub fn classify_input(raw: &str) -> Result<InputKind, UrlError> {
 	let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
 		return Err(err_untrusted());
 	};
-	if !host.contains('.') || host == "localhost" || host.ends_with(".local") {
+	if is_disallowed_host(&host) {
 		return Err(err_untrusted());
 	}
 
@@ -316,7 +352,7 @@ pub fn classify_input(raw: &str) -> Result<InputKind, UrlError> {
 		let path_is_playlist = parsed.path().starts_with("/playlist");
 		if list_ids.len() == 1 {
 			let id = &list_ids[0];
-			if is_playlist_id(id) && !id.starts_with("RD") && !id.starts_with("UL") {
+			if is_playlist_id(id) && !is_disallowed_auto_list(id) {
 				if path_is_playlist || vid_id.is_none() {
 					return Ok(InputKind::YouTubePlaylist(format!(
 						"https://www.youtube.com/playlist?list={id}"
@@ -431,7 +467,9 @@ pub fn is_safe_https_url(raw: &str) -> bool {
 	parsed.scheme() == "https"
 		&& parsed.username().is_empty()
 		&& parsed.password().is_none()
-		&& parsed.host_str().is_some_and(|h| h.contains('.'))
+		&& parsed
+			.host_str()
+			.is_some_and(|h| !is_disallowed_host(&h.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -565,5 +603,36 @@ mod tests {
 				.is_single_track()
 		);
 		assert!(classify_input("http://soundcloud.com/artist/song").is_err());
+	}
+
+	#[test]
+	fn rejects_private_loopback_ssrf_ips_and_allows_curated_yt_music_playlists() {
+		// BUG-E4: private/loopback/link-local IPv4 addresses must be rejected
+		for ssrf in [
+			"https://127.0.0.1/secret",
+			"https://169.254.169.254/latest/meta-data/",
+			"https://10.0.0.1/internal",
+			"https://172.16.0.5/internal",
+			"https://192.168.1.1/admin",
+			"https://0.0.0.0/local",
+		] {
+			assert!(classify_input(ssrf).is_err(), "must reject SSRF host: {ssrf}");
+			assert!(!is_safe_https_url(ssrf), "thumbnail URL must reject SSRF host: {ssrf}");
+		}
+
+		// BUG-E5: Desktop parity with Android for curated YouTube Music RDCLAK5uy_ playlists
+		let curated =
+			"https://music.youtube.com/playlist?list=RDCLAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY";
+		assert_eq!(
+			playlist_url(curated).unwrap(),
+			"https://www.youtube.com/playlist?list=RDCLAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY"
+		);
+		assert_eq!(
+			classify_input(curated).unwrap(),
+			InputKind::YouTubePlaylist(
+				"https://www.youtube.com/playlist?list=RDCLAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY"
+					.into()
+			)
+		);
 	}
 }

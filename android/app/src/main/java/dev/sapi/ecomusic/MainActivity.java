@@ -126,6 +126,7 @@ public final class MainActivity extends Activity {
     private String searchError = null;
     private boolean suppressUrlWatcher = false;
     private boolean suppressLangSelect = false;
+    private boolean suppressBookmarkSelect = false;
 
     private String loadedUrl = "", loadedTitle = "";
     private StatusKind statusKind = StatusKind.READY;
@@ -261,6 +262,7 @@ public final class MainActivity extends Activity {
             @Override public void onNothingSelected(AdapterView<?> p) { updateActionButtonsEnabled(); }
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 updateActionButtonsEnabled();
+                if (suppressBookmarkSelect) return;
                 if (pos > 0) {
                     String url = store.urlAt(pos - 1);
                     if (url != null) {
@@ -513,6 +515,8 @@ public final class MainActivity extends Activity {
         chipClearAb.setVisibility(View.GONE);
         chipA.setEnabled(false);
         chipB.setEnabled(false);
+        chipA.setAlpha(0.45f);
+        chipB.setAlpha(0.45f);
 
         seekBar = new AbSeekBarView(this);
         seekBar.setListener(new AbSeekBarView.Listener() {
@@ -800,6 +804,13 @@ public final class MainActivity extends Activity {
                     nextCursor = result.nextCursor;
                     totalHint = result.totalHint;
                     busy = false;
+                    int selPos = savedView.getSelectedItemPosition();
+                    String selUrl = selPos > 0 ? store.urlAt(selPos - 1) : null;
+                    if (selUrl == null || !selUrl.equals(loadedUrl)) {
+                        suppressBookmarkSelect = true;
+                        savedView.setSelection(0);
+                        suppressBookmarkSelect = false;
+                    }
                     updateActionButtonsEnabled();
                     playBtn.setEnabled(controller != null && !tracks.isEmpty());
                     rebuildFilter();
